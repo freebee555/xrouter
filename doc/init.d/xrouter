@@ -1,0 +1,101 @@
+#!/bin/bash
+### BEGIN INIT INFO
+# Provides:          xrouter
+# Required-Start:    $network
+# Required-Stop:     $network
+# Default-Start:     2 3 4 5
+# Default-Stop:      0 1 6
+# Short-Description: xRouter smart HTTP/SOCKS5/Mixed routing proxy
+# Description:       Automatically detect disrupted direct destinations and route via parent proxy.
+### END INIT INFO
+
+# Put this script under /etc/init.d/, then run "update-rc.d xrouter defaults".
+
+# Note: this script requires sudo in order to run xRouter as the specified
+# user. Please change the following variables in order to use this script.
+# xRouter searches for rc/direct/blocked/stat files under user's $HOME/.xrouter/ directory.
+BIN=/usr/local/bin/xrouter
+USER=usr
+GROUP=grp
+PID_DIR=/var/run
+PID_FILE=$PID_DIR/xrouter.pid
+LOG_FILE=/var/log/xrouter.log
+
+check_running() {
+  if [[ -r $PID_FILE ]]; then
+    read -r PID <"$PID_FILE"
+    if [[ -d "/proc/$PID" ]]; then
+      return 0
+    else
+      rm -f "$PID_FILE"
+      return 1
+    fi
+  else
+    return 2
+  fi
+}
+
+do_status() {
+  check_running
+  case $? in
+    0)
+      echo "xrouter running with PID $PID"
+      ;;
+    1)
+      echo "xrouter not running, remove PID file $PID_FILE"
+      ;;
+    2)
+      echo "Could not find PID file $PID_FILE, xrouter does not appear to be running"
+      ;;
+  esac
+  return 0
+}
+
+do_start() {
+  if [[ ! -d $PID_DIR ]]; then
+    echo "creating PID dir"
+    mkdir -p "$PID_DIR" || exit 1
+    chown "$USER:$GROUP" "$PID_DIR" || exit 1
+    chmod 0770 "$PID_DIR"
+  fi
+  if check_running; then
+    echo "xrouter already running with PID $PID"
+    return 0
+  fi
+  echo "starting xrouter"
+  sudo -u "$USER" -H -- "$BIN" >"$LOG_FILE" 2>&1 &
+  PID=$!
+  echo "$PID" > "$PID_FILE"
+  sleep 0.3
+  if ! check_running; then
+    echo "start failed"
+    return 1
+  fi
+  echo "xrouter running with PID $PID"
+  return 0
+}
+
+do_stop() {
+  if check_running; then
+    echo "stopping xrouter with PID $PID"
+    kill "$PID"
+    rm -f "$PID_FILE"
+  else
+    echo "Could not find PID file $PID_FILE"
+  fi
+}
+
+do_restart() {
+  do_stop
+  do_start
+}
+
+case "$1" in
+  start|stop|restart|status)
+    do_"$1"
+    ;;
+  *)
+    echo "Usage: $0 {start|stop|restart|status}"
+    exit 1
+    ;;
+esac

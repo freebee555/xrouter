@@ -1,0 +1,6 @@
+/target/
+/.cargo-home/
+/bin/
+/legacy-go/
+*.bak
+.DS_Store

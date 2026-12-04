@@ -1,0 +1,9 @@
+/var/log/xrouter.log {
+  rotate 4
+  weekly
+  compress
+  missingok
+  postrotate
+    /etc/init.d/xrouter restart
+  endscript
+}

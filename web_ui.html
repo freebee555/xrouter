@@ -1,0 +1,945 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>xRouter 代理状态与路由面板</title>
+<style>
+  :root {
+    --bg: #f4f6f9;
+    --card: #ffffff;
+    --border: #e2e8f0;
+    --text: #1e293b;
+    --muted: #64748b;
+    --primary: #2563eb;
+    --primary-hover: #1d4ed8;
+    --green: #16a34a;
+    --green-bg: #dcfce7;
+    --blue: #2563eb;
+    --blue-bg: #dbeafe;
+    --amber: #d97706;
+    --amber-bg: #fef3c7;
+    --red: #dc2626;
+    --red-bg: #fee2e2;
+    --teal: #0d9488;
+    --teal-bg: #ccfbf1;
+    --indigo: #4f46e5;
+    --indigo-bg: #e0e7ff;
+    --gray-bg: #f1f5f9;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    font-size: 14px;
+    line-height: 1.45;
+  }
+  .container { max-width: 1220px; margin: 0 auto; padding: 16px; }
+  .header {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 12px; margin-bottom: 16px; padding: 14px 18px;
+    background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .brand h1 { margin: 0; font-size: 18px; font-weight: 700; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600;
+  }
+  .pill-ok { background: var(--green-bg); color: var(--green); }
+  .pill-bad { background: var(--red-bg); color: var(--red); }
+  .pill-info { background: var(--gray-bg); color: var(--muted); }
+  .actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  button, .btn {
+    border: 1px solid var(--border); background: var(--card); color: var(--text);
+    padding: 6px 12px; border-radius: 6px; font-size: 13px; font-weight: 500;
+    cursor: pointer; transition: background .15s, border-color .15s;
+  }
+  button:hover { background: var(--gray-bg); }
+  .btn-primary { background: var(--primary); color: #fff; border-color: var(--primary); }
+  .btn-primary:hover { background: var(--primary-hover); }
+  .btn-green { background: var(--green-bg); color: var(--green); border-color: #bbf7d0; }
+  .btn-green:hover { background: #bbf7d0; }
+  .btn-blue { background: var(--blue-bg); color: var(--blue); border-color: #bfdbfe; }
+  .btn-blue:hover { background: #bfdbfe; }
+  .btn-red { background: var(--red-bg); color: var(--red); border-color: #fecaca; }
+  .btn-red:hover { background: #fecaca; }
+  .btn-sm { padding: 3px 8px; font-size: 12px; }
+  .grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+    gap: 12px; margin-bottom: 14px;
+  }
+  .card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+    padding: 14px 16px;
+  }
+  .card h2 {
+    margin: 0 0 10px; font-size: 13px; text-transform: uppercase;
+    letter-spacing: .04em; color: var(--muted);
+    display: flex; justify-content: space-between; align-items: center;
+  }
+  .kv { display: flex; justify-content: space-between; padding: 3px 0; gap: 8px; }
+  .kv span:first-child { color: var(--muted); }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12.5px; }
+  .parent-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; margin-bottom: 6px;
+  }
+  .parent-item:last-child { margin-bottom: 0; }
+  .override-bar {
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+    background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+    padding: 12px 16px; margin-bottom: 14px;
+  }
+  input[type="text"], select {
+    border: 1px solid var(--border); border-radius: 6px; padding: 7px 10px;
+    font-size: 13px; color: var(--text); background: #fff; outline: none;
+  }
+  input[type="text"]:focus, select:focus { border-color: var(--primary); }
+  .override-bar input[type="text"] { flex: 1; min-width: 220px; }
+  .tabs { display: flex; gap: 6px; margin-bottom: 10px; flex-wrap: wrap; }
+  .tab-btn {
+    padding: 7px 14px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--card); color: var(--muted); font-weight: 600; cursor: pointer;
+  }
+  .tab-btn.active { background: var(--primary); color: #fff; border-color: var(--primary); }
+  .panel {
+    background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+    padding: 14px 16px;
+  }
+  .toolbar {
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+    justify-content: space-between; margin-bottom: 10px;
+  }
+  .toolbar-left { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 8px 8px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; white-space: nowrap; }
+  tr:hover td { background: #f8fafc; }
+  .act-direct { background: var(--green-bg); color: var(--green); }
+  .act-proxy { background: var(--blue-bg); color: var(--blue); }
+  .act-race-direct { background: var(--teal-bg); color: var(--teal); }
+  .act-race-proxy { background: var(--indigo-bg); color: var(--indigo); }
+  .act-retry-proxy { background: var(--amber-bg); color: var(--amber); }
+  .act-blocked { background: #fae8ff; color: #a21caf; }
+  .act-failed { background: var(--red-bg); color: var(--red); }
+  .rules-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; }
+  .rule-row {
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    padding: 6px 8px; border-bottom: 1px solid var(--border);
+  }
+  .empty { color: var(--muted); padding: 18px 0; text-align: center; }
+  .toast {
+    position: fixed; right: 18px; bottom: 18px; z-index: 999;
+    background: #0f172a; color: #fff; padding: 10px 16px; border-radius: 8px;
+    font-size: 13px; box-shadow: 0 6px 20px rgba(0,0,0,.18);
+    opacity: 0; transform: translateY(8px); transition: opacity .2s, transform .2s;
+    pointer-events: none;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+  .muted { color: var(--muted); font-size: 12px; }
+  label.chk { display: inline-flex; align-items: center; gap: 5px; font-size: 13px; color: var(--text); cursor: pointer; }
+</style>
+</head>
+<body>
+<div class="container">
+  <div class="header">
+    <div class="brand">
+      <h1>xRouter 状态与路由面板</h1>
+      <span id="verPill" class="pill pill-info">v-</span>
+      <span id="netPill" class="pill pill-ok">网络正常</span>
+      <span id="uptimePill" class="pill pill-info">运行 -</span>
+      <span id="cliPill" class="pill pill-info">活跃连接 0</span>
+    </div>
+    <div class="actions">
+      <label class="chk"><input type="checkbox" id="autoRefresh" checked> 自动刷新 (2s)</label>
+      <button id="refreshBtn">立即刷新</button>
+      <button id="reloadBtn">重载规则</button>
+      <button id="resetNetBtn">重置网络状态</button>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>运行参数</h2>
+      <div class="kv"><span>监听地址</span><span id="listenVal" class="mono">-</span></div>
+      <div class="kv"><span>全局模式</span><span id="modeVal">-</span></div>
+      <div class="kv"><span>错峰竞速 (raceDelay)</span><span id="raceVal" class="mono">-</span></div>
+      <div class="kv"><span>拨号 / 读取超时</span><span id="timeoutVal" class="mono">-</span></div>
+      <div class="kv"><span>探测目标</span><span id="probeVal" class="mono">-</span></div>
+    </div>
+
+    <div class="card">
+      <h2>上游代理节点</h2>
+      <div id="parentsBox"><div class="empty">未配置上游代理（仅直连）</div></div>
+    </div>
+
+    <div class="card">
+      <h2>实时流量统计 <button id="resetTrafficBtn" class="btn-sm">清零流量</button></h2>
+      <div class="kv"><span>总流量 (↑ / ↓)</span><span id="totTrafficVal" class="mono">0 B / 0 B</span></div>
+      <div class="kv"><span>实时速率 (↑ / ↓)</span><span id="rateTrafficVal" class="mono">0 B/s / 0 B/s</span></div>
+      <div class="kv"><span>直连 / 代理流量</span><span id="splitTrafficVal" class="mono">0 B / 0 B</span></div>
+      <div class="kv"><span>累计拦截 (block)</span><span id="blockedReqVal" class="mono">0</span></div>
+    </div>
+
+    <div class="card">
+      <h2>分流与学习统计 <button id="clearTempBtn" class="btn-sm">清空临时封锁</button></h2>
+      <div class="kv"><span>手工直连 / 手工代理</span><span id="userStatsVal" class="mono">0 / 0</span></div>
+      <div class="kv"><span>自动学习直连 / 代理</span><span id="learnedStatsVal" class="mono">0 / 0</span></div>
+      <div class="kv"><span>当前临时封锁 (2m冷却)</span><span id="tempStatVal" class="mono">0</span></div>
+      <div class="kv"><span>统计域名总数</span><span id="totalStatVal" class="mono">0</span></div>
+    </div>
+
+    <div class="card">
+      <h2>运行健康与资源</h2>
+      <div class="kv"><span>TCP 连接 / UDP Flow</span><span id="rtConnsVal" class="mono">0 / 0</span></div>
+      <div class="kv"><span>UDP 细项 (SOCKS/TPROXY/共享)</span><span id="rtUdpDetailVal" class="mono">0 / 0 / 0</span></div>
+      <div class="kv"><span>协程数 / 内存 (Alloc / Sys)</span><span id="rtResVal" class="mono">0 · 0 B / 0 B</span></div>
+      <div class="kv"><span>UDP 丢包 / 回包失败</span><span id="rtUdpErrVal" class="mono">0 / 0</span></div>
+      <div class="kv"><span>Accept 异常 / 限流拒绝</span><span id="rtTcpErrVal" class="mono">0 / 0</span></div>
+    </div>
+  </div>
+
+  <div class="override-bar">
+    <strong>快速纠偏：</strong>
+    <input type="text" id="manualSite" placeholder="输入域名或 URL，例如 example.com 或 https://sub.site.com/path">
+    <button class="btn-green" id="forceDirectBtn">强制直连</button>
+    <button class="btn-blue" id="forceProxyBtn">强制代理</button>
+    <button class="btn-red" id="forceResetBtn">恢复自动</button>
+  </div>
+
+  <div class="tabs">
+    <button class="tab-btn active" data-tab="events">最近请求 <span id="evCount">(0)</span></button>
+    <button class="tab-btn" data-tab="temp">临时封锁 <span id="tempCount">(0)</span></button>
+    <button class="tab-btn" data-tab="rules">手动规则 <span id="rulesCount">(0)</span></button>
+    <button class="tab-btn" data-tab="rulesets">规则集 <span id="ruleSetsCount">(0)</span></button>
+    <button class="tab-btn" data-tab="faults">故障摘要 <span id="faultsCount">(0)</span></button>
+    <button class="tab-btn" data-tab="diagnose">规则诊断</button>
+  </div>
+
+  <div class="panel" id="tab-events">
+    <div class="toolbar">
+      <div class="toolbar-left">
+        <input type="text" id="evQuery" placeholder="筛选域名 / 客户端 IP / 原因...">
+        <select id="evAction">
+          <option value="">全部动作</option>
+          <option value="direct">直连 (direct)</option>
+          <option value="proxy">代理 (proxy)</option>
+          <option value="race-direct">竞速直连 (race-direct)</option>
+          <option value="race-proxy">竞速代理 (race-proxy)</option>
+          <option value="retry-proxy">重试代理 (retry-proxy)</option>
+          <option value="blocked">已拦截 (blocked)</option>
+          <option value="failed">失败 (failed)</option>
+        </select>
+        <label class="chk"><input type="checkbox" id="useDomainScope"> 纠偏时作用于主域名</label>
+      </div>
+      <button id="clearEventsBtn" class="btn-sm">清空列表</button>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>时间</th>
+            <th>协议</th>
+            <th>目标主机</th>
+            <th>客户端</th>
+            <th>决策</th>
+            <th>原因</th>
+            <th>上游 / 耗时</th>
+            <th>1 秒纠偏</th>
+          </tr>
+        </thead>
+        <tbody id="eventsBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="panel" id="tab-temp" style="display:none">
+    <div class="toolbar">
+      <span class="muted">命中干扰或直连超时的站点会临时走代理 2 分钟，可在此立即解除或固化规则。</span>
+      <button id="clearAllTempBtn2" class="btn-sm">全部解除</button>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>主机</th>
+            <th>主域名</th>
+            <th>剩余冷却</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody id="tempBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="panel" id="tab-rules" style="display:none">
+    <div class="rules-cols">
+      <div>
+        <h3 style="margin:0 0 8px">强制直连 (<span id="directRuleFile" class="mono muted"></span>)</h3>
+        <div id="directRulesBox"></div>
+      </div>
+      <div>
+        <h3 style="margin:0 0 8px">强制代理 (<span id="blockedRuleFile" class="mono muted"></span>)</h3>
+        <div id="blockedRulesBox"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="panel" id="tab-rulesets" style="display:none">
+    <div class="toolbar">
+      <span class="muted">按 rc 配置文件顺序匹配（优先级：手动名单 &gt; 规则集 &gt; alwaysProxy &gt; 自动学习）。支持本地或在线 JSON / SRS 规则文件。</span>
+      <button id="updateRuleSetsBtn" class="btn-primary btn-sm">立即更新在线规则</button>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>名称</th>
+            <th>动作</th>
+            <th>格式</th>
+            <th>来源</th>
+            <th>规则数</th>
+            <th>命中次数</th>
+            <th>上次更新</th>
+            <th>状态</th>
+          </tr>
+        </thead>
+        <tbody id="ruleSetsBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="panel" id="tab-faults" style="display:none">
+    <div class="toolbar">
+      <div class="toolbar-left">
+        <select id="faultCatFilter">
+          <option value="">全部分类</option>
+          <option value="upstream-socks">upstream-socks</option>
+          <option value="upstream-http">upstream-http</option>
+          <option value="tproxy-udp">tproxy-udp</option>
+          <option value="socks-udp">socks-udp</option>
+          <option value="accept">accept</option>
+          <option value="ruleset">ruleset</option>
+          <option value="panic">panic</option>
+        </select>
+        <span class="muted">持久化文件: <span id="faultFileVal" class="mono">-</span></span>
+      </div>
+      <button id="clearFaultsBtn" class="btn-sm">清空故障摘要</button>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>最近时间</th>
+            <th>分类</th>
+            <th>目标</th>
+            <th>上游</th>
+            <th>次数</th>
+            <th>摘要信息</th>
+          </tr>
+        </thead>
+        <tbody id="faultsBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="panel" id="tab-diagnose" style="display:none">
+    <div class="toolbar">
+      <div class="toolbar-left" style="flex:1">
+        <input type="text" id="diagTarget" style="min-width:260px;flex:1" placeholder="输入域名 / IP / URL，例如 www.google.com 或 https://ads.example.com:8443">
+        <input type="text" id="diagPort" style="width:90px" placeholder="端口(443)">
+        <select id="diagNet">
+          <option value="tcp">TCP</option>
+          <option value="udp">UDP</option>
+        </select>
+        <button id="diagRunBtn" class="btn-primary">立即诊断</button>
+      </div>
+      <span class="muted">只读模拟分流引擎，不会修改学习统计与命中计数</span>
+    </div>
+    <div id="diagResultBox"><div class="empty">输入目标域名或 URL 后点击“立即诊断”</div></div>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script>
+(function() {
+  const $ = (id) => document.getElementById(id);
+  let activeTab = 'events';
+  let timer = null;
+
+  function showToast(msg, isErr) {
+    const t = $('toast');
+    t.textContent = msg;
+    t.style.background = isErr ? '#b91c1c' : '#0f172a';
+    t.classList.add('show');
+    clearTimeout(t._tid);
+    t._tid = setTimeout(() => t.classList.remove('show'), 2600);
+  }
+
+  async function apiGet(path) {
+    const res = await fetch(path, { cache: 'no-store' });
+    if (!res.ok) throw new Error(await res.text() || ('HTTP ' + res.status));
+    return res.json();
+  }
+
+  async function apiPost(path, body) {
+    const res = await fetch(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-XROUTER-CSRF': '1' },
+      body: body ? JSON.stringify(body) : '{}'
+    });
+    const text = await res.text();
+    let data = {};
+    try { data = text ? JSON.parse(text) : {}; } catch (_) {}
+    if (!res.ok) throw new Error(data.error || text || ('HTTP ' + res.status));
+    return data;
+  }
+
+  function fmtBytes(n) {
+    n = Number(n || 0);
+    if (n < 1024) return n + ' B';
+    const units = ['KB', 'MB', 'GB', 'TB'];
+    let i = -1;
+    do { n /= 1024; i++; } while (n >= 1024 && i < units.length - 1);
+    return n.toFixed(n >= 100 ? 0 : 1) + ' ' + units[i];
+  }
+
+  function fmtUptime(sec) {
+    if (sec < 60) return sec + 's';
+    const m = Math.floor(sec / 60), h = Math.floor(m / 60), d = Math.floor(h / 24);
+    if (d > 0) return d + 'd ' + (h % 24) + 'h';
+    if (h > 0) return h + 'h ' + (m % 60) + 'm';
+    return m + 'm ' + (sec % 60) + 's';
+  }
+
+  function actionLabel(act) {
+    const m = {
+      'direct': '直连',
+      'proxy': '代理',
+      'race-direct': '竞速直连',
+      'race-proxy': '竞速代理',
+      'retry-proxy': '重试代理',
+      'blocked': '已拦截',
+      'failed': '失败'
+    };
+    return m[act] || act;
+  }
+
+  function makeBtn(label, cls, onClick) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'btn-sm ' + (cls || '');
+    b.textContent = label;
+    b.addEventListener('click', onClick);
+    return b;
+  }
+
+  async function applyRule(site, action) {
+    try {
+      const res = await apiPost('/api/rule', { site, action });
+      const msgMap = { direct: '已设为强制直连', blocked: '已设为强制代理', reset: '已恢复自动学习' };
+      showToast((res.site || site) + ' ' + (msgMap[action] || '已更新'));
+      await refreshAll();
+    } catch (e) {
+      showToast('操作失败: ' + e.message, true);
+    }
+  }
+
+  function renderStatus(st) {
+    $('verPill').textContent = 'v' + st.version;
+    $('uptimePill').textContent = '运行 ' + fmtUptime(st.uptimeSec || 0);
+    $('cliPill').textContent = '活跃连接 ' + (st.activeClients || 0);
+
+    const netPill = $('netPill');
+    if (st.networkBad) {
+      netPill.textContent = '网络探测异常 (' + st.estimateFailCnt + ')';
+      netPill.className = 'pill pill-bad';
+    } else {
+      netPill.textContent = '网络正常';
+      netPill.className = 'pill pill-ok';
+    }
+
+    $('listenVal').textContent = (st.listenAddrs || []).join(', ') || '-';
+    $('modeVal').textContent = st.alwaysProxy ? '全局代理 (alwaysProxy)' : '智能分流';
+    $('raceVal').textContent = st.raceDelay || '0s';
+    $('timeoutVal').textContent = (st.dialTimeout || '-') + ' / ' + (st.readTimeout || '-');
+    $('probeVal').textContent = st.estimateTarget || '-';
+
+    const tr = st.traffic || {};
+    $('totTrafficVal').textContent = fmtBytes(tr.totalTxBytes) + ' / ' + fmtBytes(tr.totalRxBytes);
+    $('rateTrafficVal').textContent = fmtBytes(Math.round(tr.txBytesPerSec || 0)) + '/s / ' + fmtBytes(Math.round(tr.rxBytesPerSec || 0)) + '/s';
+    $('splitTrafficVal').textContent = fmtBytes((tr.directTxBytes || 0) + (tr.directRxBytes || 0)) + ' / ' + fmtBytes((tr.proxyTxBytes || 0) + (tr.proxyRxBytes || 0));
+    $('blockedReqVal').textContent = String(tr.blockedRequests || 0);
+
+    const rt = st.runtime || {};
+    $('rtConnsVal').textContent = (rt.activeTcpConns || 0) + ' / ' + (rt.activeUdpFlows || 0);
+    $('rtUdpDetailVal').textContent = (rt.activeSocksUdpSessions || 0) + ' / ' + (rt.activeTproxyUdpFlows || 0) + ' / ' + (rt.activeTproxySharedUpstreams || 0);
+    $('rtResVal').textContent = (rt.goroutines || 0) + ' · ' + fmtBytes(rt.memAllocBytes) + ' / ' + fmtBytes(rt.memSysBytes) + ' (GC ' + (rt.memNumGC || 0) + ')';
+    const udpErrEl = $('rtUdpErrVal');
+    const udpDrop = rt.udpDroppedPackets || 0;
+    const udpFail = rt.udpReplyFailures || 0;
+    udpErrEl.textContent = udpDrop + ' / ' + udpFail;
+    udpErrEl.style.color = (udpDrop > 0 || udpFail > 0) ? 'var(--red)' : '';
+    const tcpErrEl = $('rtTcpErrVal');
+    const accErr = rt.tcpAcceptErrors || 0;
+    const rejErr = rt.tcpRejectedClients || 0;
+    tcpErrEl.textContent = accErr + ' / ' + rejErr;
+    tcpErrEl.style.color = (accErr > 0 || rejErr > 0) ? 'var(--amber)' : '';
+
+    $('faultFileVal').textContent = (st.configFiles && st.configFiles.faultFile) || '-';
+    const allFaults = st.faults || [];
+    $('faultsCount').textContent = '(' + allFaults.length + ')';
+    const catFilter = ($('faultCatFilter').value || '').toLowerCase();
+    const filteredFaults = catFilter ? allFaults.filter((f) => String(f.category || '').toLowerCase() === catFilter) : allFaults;
+    const fBody = $('faultsBody');
+    fBody.innerHTML = '';
+    if (filteredFaults.length === 0) {
+      fBody.innerHTML = '<tr><td colspan="6" class="empty">暂无故障摘要记录</td></tr>';
+    } else {
+      filteredFaults.forEach((f) => {
+        const tr = document.createElement('tr');
+        const tdTime = document.createElement('td'); tdTime.className = 'mono muted';
+        tdTime.textContent = (f.lastSeen || '-').replace('T', ' ').replace(/Z|[+-]\d{2}:\d{2}$/, '');
+        if (f.firstSeen && f.firstSeen !== f.lastSeen) {
+          tdTime.title = '首次: ' + f.firstSeen;
+        }
+        const tdCat = document.createElement('td');
+        const catSpan = document.createElement('span');
+        catSpan.className = 'pill ' + (f.category === 'panic' ? 'pill-bad' : 'act-retry-proxy');
+        catSpan.textContent = f.category || '-';
+        tdCat.appendChild(catSpan);
+        const tdTgt = document.createElement('td'); tdTgt.className = 'mono'; tdTgt.textContent = f.target || '-';
+        const tdUp = document.createElement('td'); tdUp.className = 'mono muted'; tdUp.textContent = f.upstream || '-';
+        const tdCnt = document.createElement('td'); tdCnt.className = 'mono'; tdCnt.textContent = 'x' + (f.count || 1);
+        const tdMsg = document.createElement('td'); tdMsg.className = 'mono'; tdMsg.textContent = f.message || '-';
+        tr.append(tdTime, tdCat, tdTgt, tdUp, tdCnt, tdMsg);
+        fBody.appendChild(tr);
+      });
+    }
+
+    const bucketByUp = {};
+    (tr.byUpstream || []).forEach((b) => { bucketByUp[b.upstream] = b; });
+
+    const pbox = $('parentsBox');
+    pbox.innerHTML = '';
+    if (!st.parents || st.parents.length === 0) {
+      pbox.innerHTML = '<div class="empty">未配置上游代理（仅直连）</div>';
+    } else {
+      st.parents.forEach((p) => {
+        const row = document.createElement('div');
+        row.className = 'parent-item';
+        const left = document.createElement('div');
+        if (p.name) {
+          const badge = document.createElement('span');
+          badge.className = 'pill act-proxy';
+          badge.style.marginRight = '6px';
+          badge.textContent = p.name;
+          left.appendChild(badge);
+        }
+        if (p.type) {
+          const tbadge = document.createElement('span');
+          tbadge.className = 'pill pill-info';
+          tbadge.style.marginRight = '8px';
+          tbadge.textContent = p.type.toUpperCase();
+          left.appendChild(tbadge);
+        }
+        const srv = document.createElement('span');
+        srv.className = 'mono';
+        srv.textContent = p.server;
+        left.appendChild(srv);
+
+        const bucket = bucketByUp[p.name ? (p.name + ' (' + p.server + ')') : p.server] || bucketByUp[p.server];
+        const meta = document.createElement('span');
+        meta.className = 'muted';
+        meta.style.marginLeft = '8px';
+        meta.textContent = '失败: ' + p.failCount + (bucket ? (' · ↑' + fmtBytes(bucket.txBytes) + ' ↓' + fmtBytes(bucket.rxBytes)) : '');
+        left.appendChild(meta);
+
+        row.appendChild(left);
+        if (p.named) {
+          const tag = document.createElement('span');
+          tag.className = 'pill pill-info';
+          tag.textContent = '分流专用';
+          row.appendChild(tag);
+        } else if (p.preferred) {
+          const tag = document.createElement('span');
+          tag.className = 'pill pill-ok';
+          tag.textContent = '当前首选';
+          row.appendChild(tag);
+        } else {
+          row.appendChild(makeBtn('设为首选', 'btn-primary', async () => {
+            try {
+              await apiPost('/api/parent/prefer', { index: p.index });
+              showToast('已切换首选上游: ' + p.server);
+              await refreshAll();
+            } catch (e) { showToast(e.message, true); }
+          }));
+        }
+        pbox.appendChild(row);
+      });
+    }
+
+    const sum = st.statsSummary || {};
+    $('userStatsVal').textContent = (sum.userDirect || 0) + ' / ' + (sum.userBlocked || 0);
+    $('learnedStatsVal').textContent = (sum.learnedDirect || 0) + ' / ' + (sum.learnedBlocked || 0);
+    $('tempStatVal').textContent = String((st.tempBlocked || []).length);
+    $('totalStatVal').textContent = String(sum.totalHosts || 0);
+
+    const tb = st.tempBlocked || [];
+    $('tempCount').textContent = '(' + tb.length + ')';
+    const tbody = $('tempBody');
+    tbody.innerHTML = '';
+    if (tb.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="4" class="empty">当前没有处于临时封锁冷却中的域名</td></tr>';
+    } else {
+      tb.forEach((item) => {
+        const tr = document.createElement('tr');
+        const c1 = document.createElement('td'); c1.className = 'mono'; c1.textContent = item.host;
+        const c2 = document.createElement('td'); c2.className = 'mono muted'; c2.textContent = item.domain || '-';
+        const c3 = document.createElement('td'); c3.textContent = item.remainingSec + 's';
+        const c4 = document.createElement('td');
+        c4.style.whiteSpace = 'nowrap';
+        c4.appendChild(makeBtn('解除冷却', '', async () => {
+          try {
+            await apiPost('/api/clear-temp-blocked', { host: item.host });
+            showToast('已解除 ' + item.host + ' 临时封锁');
+            await refreshAll();
+          } catch (e) { showToast(e.message, true); }
+        }));
+        c4.appendChild(document.createTextNode(' '));
+        c4.appendChild(makeBtn('永久代理', 'btn-blue', () => applyRule(item.host, 'blocked')));
+        c4.appendChild(document.createTextNode(' '));
+        c4.appendChild(makeBtn('永久直连', 'btn-green', () => applyRule(item.host, 'direct')));
+        tr.append(c1, c2, c3, c4);
+        tbody.appendChild(tr);
+      });
+    }
+
+    const ud = st.userDirect || [];
+    const ub = st.userBlocked || [];
+    $('rulesCount').textContent = '(' + (ud.length + ub.length) + ')';
+    $('directRuleFile').textContent = (st.configFiles && st.configFiles.directFile) || '';
+    $('blockedRuleFile').textContent = (st.configFiles && st.configFiles.blockedFile) || '';
+
+    renderRuleList($('directRulesBox'), ud, 'direct');
+    renderRuleList($('blockedRulesBox'), ub, 'blocked');
+
+    const rsets = st.ruleSets || [];
+    $('ruleSetsCount').textContent = '(' + rsets.length + ')';
+    const rsBody = $('ruleSetsBody');
+    rsBody.innerHTML = '';
+    if (rsets.length === 0) {
+      rsBody.innerHTML = '<tr><td colspan="8" class="empty">暂未在 rc 中配置 ruleSet</td></tr>';
+    } else {
+      const actBadge = { direct: 'act-direct', proxy: 'act-proxy', block: 'act-blocked' };
+      const actText = { direct: '直连 (direct)', proxy: '代理 (proxy)', block: '拦截 (block)' };
+      rsets.forEach((rs) => {
+        const tr = document.createElement('tr');
+        const tdName = document.createElement('td'); tdName.className = 'mono'; tdName.textContent = rs.name;
+        const tdAct = document.createElement('td');
+        const b = document.createElement('span');
+        const isNamedProxy = /^proxy[1-9]\d*$/.test(rs.action || '');
+        b.className = 'pill ' + (isNamedProxy ? 'act-proxy' : (actBadge[rs.action] || 'pill-info'));
+        b.textContent = isNamedProxy ? ('代理 (' + rs.action + ')') : (actText[rs.action] || rs.action);
+        tdAct.appendChild(b);
+        const tdFmt = document.createElement('td'); tdFmt.className = 'mono'; tdFmt.textContent = (rs.format || 'auto').toUpperCase() + (rs.remote ? ' · 在线' : ' · 本地');
+        const tdSrc = document.createElement('td'); tdSrc.className = 'mono muted'; tdSrc.textContent = rs.source;
+        const tdCnt = document.createElement('td'); tdCnt.className = 'mono'; tdCnt.textContent = Number(rs.ruleCount || 0).toLocaleString();
+        const tdHit = document.createElement('td'); tdHit.className = 'mono'; tdHit.textContent = Number(rs.hitCount || 0).toLocaleString();
+        const tdTime = document.createElement('td'); tdTime.className = 'mono muted';
+        tdTime.textContent = rs.lastUpdated ? rs.lastUpdated.replace('T', ' ').replace(/Z|[+-]\d{2}:\d{2}$/, '') : '-';
+        const tdSt = document.createElement('td');
+        const sp = document.createElement('span');
+        if (rs.lastError) {
+          sp.className = 'pill pill-bad';
+          sp.textContent = rs.loaded ? '更新失败 (用缓存)' : '加载失败';
+          sp.title = rs.lastError;
+        } else if (rs.loaded) {
+          sp.className = 'pill pill-ok';
+          sp.textContent = '已就绪';
+        } else {
+          sp.className = 'pill pill-info';
+          sp.textContent = '等待拉取';
+        }
+        tdSt.appendChild(sp);
+        if (rs.lastError) {
+          const errDiv = document.createElement('div');
+          errDiv.className = 'muted';
+          errDiv.textContent = rs.lastError;
+          tdSt.appendChild(errDiv);
+        }
+        tr.append(tdName, tdAct, tdFmt, tdSrc, tdCnt, tdHit, tdTime, tdSt);
+        rsBody.appendChild(tr);
+      });
+    }
+  }
+
+  function renderRuleList(box, items, currentKind) {
+    box.innerHTML = '';
+    if (!items.length) {
+      box.innerHTML = '<div class="empty">暂无自定义规则</div>';
+      return;
+    }
+    items.forEach((site) => {
+      const row = document.createElement('div');
+      row.className = 'rule-row';
+      const s = document.createElement('span');
+      s.className = 'mono';
+      s.textContent = site;
+      const ops = document.createElement('span');
+      if (currentKind === 'direct') {
+        ops.appendChild(makeBtn('改走代理', 'btn-blue', () => applyRule(site, 'blocked')));
+      } else {
+        ops.appendChild(makeBtn('改走直连', 'btn-green', () => applyRule(site, 'direct')));
+      }
+      ops.appendChild(document.createTextNode(' '));
+      ops.appendChild(makeBtn('删除', 'btn-red', () => applyRule(site, 'reset')));
+      row.append(s, ops);
+      box.appendChild(row);
+    });
+  }
+
+  function renderEvents(data) {
+    const list = data.events || [];
+    $('evCount').textContent = '(' + list.length + ')';
+    const tbody = $('eventsBody');
+    tbody.innerHTML = '';
+    if (list.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="8" class="empty">暂无请求记录</td></tr>';
+      return;
+    }
+    const useDomain = $('useDomainScope').checked;
+    list.forEach((ev) => {
+      const tr = document.createElement('tr');
+      const target = (useDomain && ev.domain) ? ev.domain : (ev.host || ev.hostPort);
+
+      const tdTime = document.createElement('td'); tdTime.className = 'mono muted'; tdTime.textContent = ev.time;
+      const tdProto = document.createElement('td'); tdProto.className = 'mono'; tdProto.textContent = ev.protocol;
+
+      const tdHost = document.createElement('td');
+      const mainHost = document.createElement('div'); mainHost.className = 'mono'; mainHost.textContent = ev.hostPort || ev.host;
+      tdHost.appendChild(mainHost);
+      if (ev.domain && ev.domain !== ev.host) {
+        const sub = document.createElement('div'); sub.className = 'muted mono'; sub.textContent = '主域: ' + ev.domain;
+        tdHost.appendChild(sub);
+      }
+
+      const tdCli = document.createElement('td'); tdCli.className = 'mono muted'; tdCli.textContent = ev.client || '-';
+
+      const tdAct = document.createElement('td');
+      const badge = document.createElement('span');
+      badge.className = 'pill act-' + ev.action;
+      badge.textContent = actionLabel(ev.action);
+      tdAct.appendChild(badge);
+
+      const tdReason = document.createElement('td');
+      tdReason.textContent = ev.error ? (ev.reason + ' (' + ev.error + ')') : ev.reason;
+
+      const tdUp = document.createElement('td'); tdUp.className = 'mono';
+      tdUp.textContent = (ev.upstream || '-') + ' · ' + ev.durationMs + 'ms';
+
+      const tdOps = document.createElement('td'); tdOps.style.whiteSpace = 'nowrap';
+      tdOps.appendChild(makeBtn('直连', 'btn-green', () => applyRule(target, 'direct')));
+      tdOps.appendChild(document.createTextNode(' '));
+      tdOps.appendChild(makeBtn('代理', 'btn-blue', () => applyRule(target, 'blocked')));
+      tdOps.appendChild(document.createTextNode(' '));
+      tdOps.appendChild(makeBtn('重置', '', () => applyRule(target, 'reset')));
+
+      tr.append(tdTime, tdProto, tdHost, tdCli, tdAct, tdReason, tdUp, tdOps);
+      tbody.appendChild(tr);
+    });
+  }
+
+  async function refreshAll() {
+    try {
+      const q = encodeURIComponent($('evQuery').value.trim());
+      const act = encodeURIComponent($('evAction').value);
+      const [st, ev] = await Promise.all([
+        apiGet('/api/status'),
+        apiGet('/api/events?q=' + q + '&action=' + act)
+      ]);
+      renderStatus(st);
+      renderEvents(ev);
+    } catch (e) {
+      showToast('刷新失败: ' + e.message, true);
+    }
+  }
+
+  document.querySelectorAll('.tab-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      activeTab = btn.dataset.tab;
+      document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b === btn));
+      ['events', 'temp', 'rules', 'rulesets', 'faults', 'diagnose'].forEach((name) => {
+        $('tab-' + name).style.display = (name === activeTab) ? '' : 'none';
+      });
+    });
+  });
+
+  $('faultCatFilter').addEventListener('change', refreshAll);
+  $('clearFaultsBtn').addEventListener('click', async () => {
+    try { await apiPost('/api/clear-faults'); showToast('已清空故障摘要'); await refreshAll(); }
+    catch (e) { showToast(e.message, true); }
+  });
+
+  function renderDiagnosis(d) {
+    const box = $('diagResultBox');
+    box.innerHTML = '';
+
+    const wrap = document.createElement('div');
+    wrap.style.display = 'grid';
+    wrap.style.gap = '10px';
+
+    const addKV = (k, vNode) => {
+      const row = document.createElement('div');
+      row.className = 'kv';
+      const s1 = document.createElement('span'); s1.textContent = k;
+      row.append(s1, vNode);
+      wrap.appendChild(row);
+    };
+
+    const targetSpan = document.createElement('span');
+    targetSpan.className = 'mono';
+    targetSpan.textContent = d.target + ' (' + String(d.network || 'tcp').toUpperCase() + (d.domain ? (', 主域 ' + d.domain) : '') + ')';
+    addKV('目标解析', targetSpan);
+
+    const actSpan = document.createElement('span');
+    const actBadge = document.createElement('span');
+    const clsMap = { direct: 'act-direct', proxy: 'act-proxy', block: 'act-blocked' };
+    actBadge.className = 'pill ' + (clsMap[d.action] || 'pill-info');
+    actBadge.textContent = actionLabel(d.action === 'block' ? 'blocked' : d.action);
+    const reasonText = document.createElement('span');
+    reasonText.className = 'mono muted';
+    reasonText.style.marginLeft = '8px';
+    reasonText.textContent = d.reason || '-';
+    actSpan.append(actBadge, reasonText);
+    addKV('最终决策', actSpan);
+
+    const upSpan = document.createElement('span');
+    upSpan.className = 'mono';
+    upSpan.textContent = d.upstream || '-';
+    addKV('出站路径', upSpan);
+
+    const stSpan = document.createElement('span');
+    stSpan.className = 'mono';
+    stSpan.textContent = d.siteState || '-';
+    addKV('站点学习状态', stSpan);
+
+    const flagsSpan = document.createElement('span');
+    flagsSpan.className = 'mono';
+    flagsSpan.textContent = '端口放行: ' + (d.portAllowed ? '是' : '否') + ' · 错峰竞速: ' + (d.wouldRace ? '是' : '否');
+    addKV('运行约束', flagsSpan);
+
+    const matchBox = document.createElement('div');
+    const mh = document.createElement('div');
+    mh.style.margin = '6px 0';
+    mh.style.fontWeight = '600';
+    mh.textContent = '命中的 ruleSet (' + (d.matchedSets ? d.matchedSets.length : 0) + ')：';
+    matchBox.appendChild(mh);
+    if (!d.matchedSets || d.matchedSets.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'muted';
+      empty.textContent = '未命中任何自定义 ruleSet';
+      matchBox.appendChild(empty);
+    } else {
+      d.matchedSets.forEach((m) => {
+        const row = document.createElement('div');
+        row.className = 'rule-row';
+        const left = document.createElement('span');
+        left.className = 'mono';
+        left.textContent = m.name + ' (' + m.action + ')';
+        const badge = document.createElement('span');
+        badge.className = 'pill ' + (m.winner ? 'pill-ok' : 'pill-info');
+        badge.textContent = m.winner ? '实际生效' : '被前序规则覆盖';
+        row.append(left, badge);
+        matchBox.appendChild(row);
+      });
+    }
+    wrap.appendChild(matchBox);
+    box.appendChild(wrap);
+  }
+
+  async function runDiagnosis() {
+    const target = $('diagTarget').value.trim();
+    if (!target) { showToast('请输入待诊断的目标域名或 URL', true); return; }
+    const port = $('diagPort').value.trim();
+    const net = $('diagNet').value;
+    try {
+      const data = await apiGet('/api/diagnose?target=' + encodeURIComponent(target) + '&port=' + encodeURIComponent(port) + '&network=' + encodeURIComponent(net));
+      renderDiagnosis(data);
+    } catch (e) {
+      showToast('诊断失败: ' + e.message, true);
+    }
+  }
+  $('diagRunBtn').addEventListener('click', runDiagnosis);
+  $('diagTarget').addEventListener('keydown', (e) => { if (e.key === 'Enter') runDiagnosis(); });
+  $('resetTrafficBtn').addEventListener('click', async () => {
+    try { await apiPost('/api/reset-traffic'); showToast('已清零流量统计'); await refreshAll(); }
+    catch (e) { showToast(e.message, true); }
+  });
+
+  $('refreshBtn').addEventListener('click', refreshAll);
+  $('evQuery').addEventListener('input', refreshAll);
+  $('evAction').addEventListener('change', refreshAll);
+  $('useDomainScope').addEventListener('change', refreshAll);
+
+  $('reloadBtn').addEventListener('click', async () => {
+    try { await apiPost('/api/reload'); showToast('已重载规则与 PAC'); await refreshAll(); }
+    catch (e) { showToast(e.message, true); }
+  });
+  $('updateRuleSetsBtn').addEventListener('click', async () => {
+    const btn = $('updateRuleSetsBtn');
+    btn.disabled = true;
+    try {
+      await apiPost('/api/rulesets/update');
+      showToast('规则集更新检查完成');
+      await refreshAll();
+    } catch (e) {
+      showToast('更新失败: ' + e.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  $('resetNetBtn').addEventListener('click', async () => {
+    try { await apiPost('/api/reset-network'); showToast('已重置网络状态与连接池'); await refreshAll(); }
+    catch (e) { showToast(e.message, true); }
+  });
+  $('clearEventsBtn').addEventListener('click', async () => {
+    try { await apiPost('/api/clear-events'); showToast('已清空事件列表'); await refreshAll(); }
+    catch (e) { showToast(e.message, true); }
+  });
+  const clearAllTemp = async () => {
+    try { await apiPost('/api/clear-temp-blocked', {}); showToast('已清空所有临时封锁'); await refreshAll(); }
+    catch (e) { showToast(e.message, true); }
+  };
+  $('clearTempBtn').addEventListener('click', clearAllTemp);
+  $('clearAllTempBtn2').addEventListener('click', clearAllTemp);
+
+  const manualAction = (act) => {
+    const val = $('manualSite').value.trim();
+    if (!val) { showToast('请先输入域名或 URL', true); return; }
+    applyRule(val, act).then(() => { $('manualSite').value = ''; });
+  };
+  $('forceDirectBtn').addEventListener('click', () => manualAction('direct'));
+  $('forceProxyBtn').addEventListener('click', () => manualAction('blocked'));
+  $('forceResetBtn').addEventListener('click', () => manualAction('reset'));
+
+  function syncTimer() {
+    clearInterval(timer);
+    if ($('autoRefresh').checked) {
+      timer = setInterval(refreshAll, 2000);
+    }
+  }
+  $('autoRefresh').addEventListener('change', syncTimer);
+
+  refreshAll();
+  syncTimer();
+})();
+</script>
+</body>
+</html>

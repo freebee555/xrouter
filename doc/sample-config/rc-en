@@ -1,0 +1,128 @@
+# Lines starting with "#" are comments.
+#
+# Local listen address. Repeat to specify multiple listeners.
+# Supported protocols:
+#
+# Mixed proxy (HTTP + SOCKS5 + /pac on a single port):
+#   listen = mixed://127.0.0.1:7777
+#
+# HTTP proxy (browsers can use this address, or fetch /pac for PAC):
+#   listen = http://127.0.0.1:7777
+#
+# SOCKS5 proxy (for native SOCKS5 clients such as curl, ssh, browser extensions):
+#   listen = socks5://127.0.0.1:1080
+#
+# Linux TPROXY transparent proxy (TCP + UDP):
+#   listen = tproxy://0.0.0.0:7893
+#
+# If server_address is 0.0.0.0, xRouter listens on all local IP addresses.
+# Specify an external host:port for PAC replies when behind port forwarding:
+#   listen = http://127.0.0.1:7777 1.2.3.4:5678
+#
+listen = http://127.0.0.1:7777
+
+# Log file path, defaults to stdout
+#logFile =
+
+# By default, xRouter only uses a parent proxy when direct access is disrupted or unreachable.
+# If set to true, all traffic is routed through the default parent proxy.
+#alwaysProxy = false
+
+#############################
+# Parent proxy
+#############################
+
+# Supports SOCKS5 and HTTP CONNECT upstreams (optional user:password@ auth):
+#
+#   proxy = socks5://127.0.0.1:1080
+#   proxy = socks5://user:password@127.0.0.1:1080
+#   proxy = http://user:password@127.0.0.1:8080
+#
+# Repeat `proxy =` for default failover pools, or define `proxy1`, `proxy2`, ... for ruleSet routing:
+#   proxy1 = socks5://127.0.0.1:1081
+#   proxy2 = http://127.0.0.1:8082
+#
+# Legacy socksParent config is still accepted:
+#   socksParent = 127.0.0.1:1080
+#
+#proxy = socks5://127.0.0.1:1080
+
+#############################
+# Authentication
+#############################
+
+# Allowed client IPv4/IPv6 CIDR list (include 127.0.0.1 when enabled)
+#allowedClient = 127.0.0.1, 192.168.1.0/24, 10.0.0.0/8, ::1
+
+# Require username and password authentication for HTTP and SOCKS5 listeners
+#userPasswd = username:password
+
+# Or specify multiple users in a file (username:password[:port] per line)
+#userPasswdFile = /path/to/file
+
+# Auth cache duration
+#authTimeout = 2h
+
+#############################
+# Advanced options
+#############################
+
+# Treat a specific HTTP error code as disrupted and retry via parent proxy
+#httpErrorCode =
+
+# Worker threads to use
+#core = 2
+
+# Host/URI used for periodic timeout estimation
+#estimateTarget = connect.rom.miui.com/generate_204
+
+# Staggered racing delay for unverified hosts (`0` disables)
+#raceDelay = 500ms
+
+# Allowed TCP tunnel target ports (HTTP CONNECT / SOCKS5 CONNECT)
+#tunnelAllowedPort = 80, 443
+
+# Allowed SOCKS5 UDP target ports (unrestricted by default; supports ranges and `all`)
+#udpAllowedPort = 53, 443, 3478, 10000-20000
+
+# Dial and first-byte read timeouts
+#dialTimeout = 5s
+#readTimeout = 5s
+
+# Detect direct TLS handshake interference / anomalous server alerts (default true)
+#detectSSLErr = true
+
+# Linux TPROXY outbound SO_MARK & initial-packet sniffing
+#tproxyMark = 255
+#tproxySniff = true
+#tproxySniffTimeout = 150ms
+
+# Override stat/blocked/direct file paths (defaults to config directory)
+#statFile = <dir to rc file>/stat
+#blockedFile = <dir to rc file>/blocked
+#directFile = <dir to rc file>/direct
+
+#############################
+# Custom rulesets (sing-box JSON & SRS)
+#############################
+
+# Syntax: ruleSet = <direct|proxy|proxy1|proxy2|...|block> <url_or_path> [json|srs]
+#ruleSet = block https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs
+#ruleSet = direct https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs
+#ruleSet = proxy ~/.xrouter/my-proxy-rules.json
+
+# Remote ruleset background update interval (`0` disables)
+#ruleUpdateInterval = 24h
+
+# Local cache directory for remote rulesets
+#ruleCacheDir = ~/.xrouter/rules
+
+#############################
+# Embedded Web dashboard
+#############################
+
+# Web UI listen address (disabled if empty)
+#webAddr = 127.0.0.1:7778
+
+# Web UI HTTP Basic auth (strongly recommended if listening beyond localhost)
+#webAuth = admin:yourpassword

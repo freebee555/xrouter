@@ -1,0 +1,16 @@
+[Unit]
+Description=xRouter Smart HTTP/SOCKS5/TPROXY Proxy and Web Dashboard
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/xrouter -rc /etc/xrouter/rc
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+AmbientCapabilities=CAP_NET_ADMIN
+
+[Install]
+WantedBy=multi-user.target
