@@ -1,3 +1,10 @@
+1.0.1 (2026-12-05)
+    * Add exponential backoff cooldown for named TPROXY UDP upstreams and share cooldown across fallback flows
+    * Evict dedicated TPROXY UDP upstream slots immediately when SOCKS5 control connection closes (EOF)
+    * Dispatch Linux TPROXY UDP packets onto bounded async tasks to prevent head-of-line blocking during upstream restarts
+    * Format FaultStore and RuleSet RFC 3339 timestamps using local time with second precision
+    * Clean up unused import and deprecated AsyncFd::new warnings on Linux
+
 1.0.0 - xRouter V1.0 (2026-12-04)
     * Full Rust rewrite of the routing proxy engine, rebranded to xRouter V1.0
     * Unified HTTP/PAC, SOCKS5 (TCP + UDP ASSOCIATE), Mixed, and Linux TPROXY listeners

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use arc_swap::ArcSwap;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, SecondsFormat};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
@@ -91,8 +91,8 @@ impl CompiledRuleSet {
         let last_updated = self
             .last_updated
             .map(|st| {
-                let dt: DateTime<Utc> = st.into();
-                dt.to_rfc3339()
+                let dt: DateTime<Local> = st.into();
+                dt.to_rfc3339_opts(SecondsFormat::Secs, false)
             })
             .unwrap_or_default();
         RuleSetStatus {

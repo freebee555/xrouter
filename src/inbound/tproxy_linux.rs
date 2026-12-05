@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::unix::AsyncFd;
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::watch;
+use tokio::net::{TcpListener, UdpSocket};
+use tokio::sync::{watch, Semaphore};
 
 use crate::inbound::socks5_udp::{unmap_sockaddr, MAX_SOCKS_UDP_PACKET_SIZE};
 use crate::inbound::tproxy::{handle_tproxy_tcp_conn, is_tproxy_self_target};
@@ -299,7 +299,9 @@ pub async fn serve_tproxy_linux(
             return;
         }
     };
-    let async_udp = match AsyncFd::new(udp_sock) {
+    // SAFETY: `udp_sock` is an owned socket2::Socket whose raw fd stays valid and open
+    // until the `AsyncFd` drops it.
+    let async_udp = match unsafe { AsyncFd::register(udp_sock) } {
         Ok(a) => Arc::new(a),
         Err(e) => {
             eprintln!("listen tproxy udp AsyncFd failed: {e}");
@@ -322,6 +324,8 @@ pub async fn serve_tproxy_linux(
     let st_u = Arc::clone(&state);
     let mgr_u = Arc::clone(&udp_mgr);
     let udp_task = tokio::spawn(async move {
+        const MAX_INFLIGHT_TPROXY_UDP_TASKS: usize = 256;
+        let udp_sem = Arc::new(Semaphore::new(MAX_INFLIGHT_TPROXY_UDP_TASKS));
         let mut buf = vec![0u8; MAX_SOCKS_UDP_PACKET_SIZE];
         loop {
             tokio::select! {
@@ -338,7 +342,19 @@ pub async fn serve_tproxy_linux(
                         match guard.try_io(|inner| recv_msg_orig_dst(inner.as_raw_fd(), &mut buf)) {
                             Ok(Ok((n, src_addr, orig_dst))) => {
                                 if n > 0 {
-                                    mgr_u.handle_packet(src_addr, orig_dst, &buf[..n]).await;
+                                    match Arc::clone(&udp_sem).try_acquire_owned() {
+                                        Ok(permit) => {
+                                            let pkt = buf[..n].to_vec();
+                                            let mgr = Arc::clone(&mgr_u);
+                                            tokio::spawn(async move {
+                                                let _permit = permit;
+                                                mgr.handle_packet(src_addr, orig_dst, &pkt).await;
+                                            });
+                                        }
+                                        Err(_) => {
+                                            st_u.health.inc_udp_drop();
+                                        }
+                                    }
                                 }
                             }
                             Ok(Err(_)) => {

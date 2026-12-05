@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -265,6 +265,8 @@ impl TProxyUdpManager {
                 upstream: tokio::sync::Mutex::new(None),
                 upstream_backoff: Mutex::new((Duration::ZERO, None)),
                 named_upstreams: tokio::sync::Mutex::new(HashMap::new()),
+                named_backoffs: Mutex::new(HashMap::new()),
+                next_conn_id: AtomicU64::new(1),
                 attached_shared: Mutex::new(Vec::new()),
                 logged_dst: Mutex::new(HashSet::new()),
                 last_denied_log: Mutex::new(None),
@@ -323,7 +325,9 @@ impl TProxyUdpManager {
     }
 }
 
+#[derive(Debug)]
 struct FlowUpstreamConn {
+    conn_id: u64,
     udp: Arc<UdpSocket>,
     relay_addr: SocketAddr,
     srv_label: String,
@@ -351,6 +355,8 @@ pub struct TProxyUdpFlow {
     upstream: tokio::sync::Mutex<Option<Arc<FlowUpstreamConn>>>,
     upstream_backoff: Mutex<(Duration, Option<Instant>)>,
     named_upstreams: tokio::sync::Mutex<HashMap<String, Arc<FlowUpstreamConn>>>,
+    named_backoffs: Mutex<HashMap<String, (Duration, Option<Instant>)>>,
+    next_conn_id: AtomicU64,
 
     attached_shared: Mutex<Vec<Arc<TProxySharedUpstream>>>,
 
@@ -651,11 +657,75 @@ impl TProxyUdpFlow {
                 self.mgr.state.traffic.add(&srv, false, payload_len as i64, 0);
                 return Ok(srv);
             }
+            if su.in_cooldown(Instant::now()) {
+                return Err(CowError::Message(
+                    "tproxy shared udp upstream in cooldown".into(),
+                ));
+            }
         }
         // Fallback: per-flow dedicated upstream socket
         let srv = self.send_via_dedicated_upstream(proxy_name, pkt).await?;
         self.mgr.state.traffic.add(&srv, false, payload_len as i64, 0);
         Ok(srv)
+    }
+
+    fn in_dedicated_cooldown(&self, proxy_name: &str, now: Instant) -> bool {
+        if proxy_name.is_empty() {
+            self.upstream_backoff
+                .lock()
+                .1
+                .is_some_and(|ra| now < ra)
+        } else {
+            self.named_backoffs
+                .lock()
+                .get(proxy_name)
+                .and_then(|(_, ra)| *ra)
+                .is_some_and(|ra| now < ra)
+        }
+    }
+
+    fn note_dedicated_failure(&self, proxy_name: &str) {
+        let next_dur = |cur: Duration| -> Duration {
+            if cur.is_zero() {
+                DEFAULT_SOCKS_UDP_UPSTREAM_RETRY_BASE
+            } else {
+                (cur * 2).min(DEFAULT_SOCKS_UDP_UPSTREAM_RETRY_MAX)
+            }
+        };
+        if proxy_name.is_empty() {
+            let mut bo = self.upstream_backoff.lock();
+            bo.0 = next_dur(bo.0);
+            bo.1 = Some(Instant::now() + bo.0);
+        } else {
+            let mut map = self.named_backoffs.lock();
+            let entry = map
+                .entry(proxy_name.to_string())
+                .or_insert((Duration::ZERO, None));
+            entry.0 = next_dur(entry.0);
+            entry.1 = Some(Instant::now() + entry.0);
+        }
+    }
+
+    fn reset_dedicated_backoff(&self, proxy_name: &str) {
+        if proxy_name.is_empty() {
+            *self.upstream_backoff.lock() = (Duration::ZERO, None);
+        } else {
+            self.named_backoffs.lock().remove(proxy_name);
+        }
+    }
+
+    async fn reset_dedicated_upstream(&self, proxy_name: &str, conn_id: u64) {
+        if proxy_name.is_empty() {
+            let mut g = self.upstream.lock().await;
+            if g.as_ref().is_some_and(|c| c.conn_id == conn_id) {
+                g.take();
+            }
+        } else {
+            let mut g = self.named_upstreams.lock().await;
+            if g.get(proxy_name).is_some_and(|c| c.conn_id == conn_id) {
+                g.remove(proxy_name);
+            }
+        }
     }
 
     async fn send_via_dedicated_upstream(
@@ -664,11 +734,17 @@ impl TProxyUdpFlow {
         pkt: &[u8],
     ) -> Result<String> {
         let conn = self.get_or_init_dedicated_upstream(proxy_name).await?;
-        conn.udp
-            .send_to(pkt, conn.relay_addr)
-            .await
-            .map_err(CowError::Io)?;
-        Ok(conn.srv_label.clone())
+        match conn.udp.send_to(pkt, conn.relay_addr).await {
+            Ok(_) => {
+                self.reset_dedicated_backoff(proxy_name);
+                Ok(conn.srv_label.clone())
+            }
+            Err(e) => {
+                self.reset_dedicated_upstream(proxy_name, conn.conn_id).await;
+                self.note_dedicated_failure(proxy_name);
+                Err(CowError::Io(e))
+            }
+        }
     }
 
     async fn get_or_init_dedicated_upstream(
@@ -677,14 +753,14 @@ impl TProxyUdpFlow {
     ) -> Result<Arc<FlowUpstreamConn>> {
         if proxy_name.is_empty() {
             let mut g = self.upstream.lock().await;
+            if self.closed.load(Ordering::Acquire) {
+                return Err(CowError::Message("tproxy udp flow closed".into()));
+            }
             if let Some(ref c) = *g {
                 return Ok(Arc::clone(c));
             }
-            let now = Instant::now();
-            if let (_, Some(ra)) = *self.upstream_backoff.lock() {
-                if now < ra {
-                    return Err(CowError::Message("tproxy udp upstream in cooldown".into()));
-                }
+            if self.in_dedicated_cooldown("", Instant::now()) {
+                return Err(CowError::Message("tproxy udp upstream in cooldown".into()));
             }
             let assoc = match self
                 .mgr
@@ -699,13 +775,7 @@ impl TProxyUdpFlow {
             {
                 Ok(a) => a,
                 Err(e) => {
-                    let mut bo = self.upstream_backoff.lock();
-                    bo.0 = if bo.0.is_zero() {
-                        DEFAULT_SOCKS_UDP_UPSTREAM_RETRY_BASE
-                    } else {
-                        (bo.0 * 2).min(DEFAULT_SOCKS_UDP_UPSTREAM_RETRY_MAX)
-                    };
-                    bo.1 = Some(Instant::now() + bo.0);
+                    self.note_dedicated_failure("");
                     return Err(e);
                 }
             };
@@ -714,10 +784,18 @@ impl TProxyUdpFlow {
             Ok(c)
         } else {
             let mut g = self.named_upstreams.lock().await;
+            if self.closed.load(Ordering::Acquire) {
+                return Err(CowError::Message("tproxy udp flow closed".into()));
+            }
             if let Some(c) = g.get(proxy_name) {
                 return Ok(Arc::clone(c));
             }
-            let assoc = self
+            if self.in_dedicated_cooldown(proxy_name, Instant::now()) {
+                return Err(CowError::Message(format!(
+                    "tproxy udp upstream ({proxy_name}) in cooldown"
+                )));
+            }
+            let assoc = match self
                 .mgr
                 .state
                 .parents
@@ -727,7 +805,14 @@ impl TProxyUdpFlow {
                     &self.mgr.state.timeouts,
                     &self.mgr.state.faults,
                 )
-                .await?;
+                .await
+            {
+                Ok(a) => a,
+                Err(e) => {
+                    self.note_dedicated_failure(proxy_name);
+                    return Err(e);
+                }
+            };
             let c = self.build_dedicated_conn(assoc, proxy_name).await?;
             g.insert(proxy_name.to_string(), Arc::clone(&c));
             Ok(c)
@@ -737,7 +822,7 @@ impl TProxyUdpFlow {
     async fn build_dedicated_conn(
         self: &Arc<Self>,
         assoc: SocksUdpAssoc,
-        _proxy_name: &str,
+        proxy_name: &str,
     ) -> Result<Arc<FlowUpstreamConn>> {
         let bind_addr = if assoc.relay_addr.is_ipv6() {
             SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
@@ -745,22 +830,28 @@ impl TProxyUdpFlow {
             SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
         };
         let udp = Arc::new(listen_outbound_udp(bind_addr, self.mgr.state.config.tproxy_mark).await?);
+        let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
         let srv_label = assoc.parent.label();
         let relay_addr = assoc.relay_addr;
         let mut ctrl = assoc.ctrl_conn;
 
+        let f_ctrl = Arc::clone(self);
+        let pname_ctrl = proxy_name.to_string();
         let ctrl_h = tokio::spawn(async move {
             let mut b = [0u8; 64];
-            while let Ok(n) = ctrl.read(&mut b).await {
-                if n == 0 {
-                    break;
+            loop {
+                match ctrl.read(&mut b).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
                 }
             }
+            f_ctrl.reset_dedicated_upstream(&pname_ctrl, conn_id).await;
         });
 
         let f_clone = Arc::clone(self);
         let u_clone = Arc::clone(&udp);
         let srv_clone = srv_label.clone();
+        let pname_pump = proxy_name.to_string();
         let pump_h = tokio::spawn(async move {
             let mut buf = vec![0u8; MAX_SOCKS_UDP_PACKET_SIZE];
             let exp = unmap_sockaddr(relay_addr);
@@ -791,9 +882,11 @@ impl TProxyUdpFlow {
                     }
                 }
             }
+            f_clone.reset_dedicated_upstream(&pname_pump, conn_id).await;
         });
 
         Ok(Arc::new(FlowUpstreamConn {
+            conn_id,
             udp,
             relay_addr,
             srv_label,
@@ -1029,6 +1122,10 @@ impl TProxySharedUpstream {
         Ok(inner)
     }
 
+    fn in_cooldown(&self, now: Instant) -> bool {
+        self.backoff.lock().1.is_some_and(|ra| now < ra)
+    }
+
     fn note_failure(&self) {
         let mut bo = self.backoff.lock();
         bo.0 = if bo.0.is_zero() {
@@ -1187,6 +1284,56 @@ mod tests {
         )
         .await;
         assert_eq!(mgr.flow_count(), 0);
+
+        mgr.close().await;
+    }
+
+    #[tokio::test]
+    async fn test_tproxy_udp_named_backoff_and_dedicated_reset() {
+        let mut cfg = Config::default();
+        cfg.stat_file.clear();
+        cfg.direct_file.clear();
+        cfg.blocked_file.clear();
+        cfg.fault_file.clear();
+        let state = AppState::build(cfg).unwrap();
+
+        let rw = Arc::new(MockReplyWriter {
+            replies: Mutex::new(Vec::new()),
+        });
+        let mgr = TProxyUdpManager::new(Arc::clone(&state), "0.0.0.0:7893".into(), rw);
+
+        let su = mgr.get_or_create_shared_upstream("proxy2").unwrap();
+        assert!(!su.in_cooldown(Instant::now()));
+        su.note_failure();
+        assert!(su.in_cooldown(Instant::now()));
+
+        let flow = mgr
+            .get_or_create_flow(
+                "192.168.1.5:50000".parse().unwrap(),
+                "8.8.4.4:443".parse().unwrap(),
+            )
+            .unwrap();
+
+        // First call fails because proxy2 is not configured, and records named backoff.
+        let err1 = flow
+            .get_or_init_dedicated_upstream("proxy2")
+            .await
+            .unwrap_err();
+        assert!(!err1.to_string().contains("in cooldown"));
+
+        // Immediate second call must short-circuit with cooldown.
+        let err2 = flow
+            .get_or_init_dedicated_upstream("proxy2")
+            .await
+            .unwrap_err();
+        assert!(
+            err2.to_string().contains("in cooldown"),
+            "unexpected err2: {err2}"
+        );
+
+        // Resetting backoff allows retrying immediately.
+        flow.reset_dedicated_backoff("proxy2");
+        assert!(!flow.in_dedicated_cooldown("proxy2", Instant::now()));
 
         mgr.close().await;
     }

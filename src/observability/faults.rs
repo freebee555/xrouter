@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, SecondsFormat, Utc};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
@@ -89,8 +89,9 @@ impl FaultStore {
         let tgt = target.trim().to_string();
         let up = upstream.trim().to_string();
 
-        let now = Utc::now();
-        let now_str = now.to_rfc3339();
+        let now_local = Local::now();
+        let now = now_local.with_timezone(&Utc);
+        let now_str = now_local.to_rfc3339_opts(SecondsFormat::Secs, false);
 
         let mut g = self.inner.lock();
         let mut matched_idx = None;
@@ -249,7 +250,14 @@ mod tests {
         fs.record("upstream", "example.com:443", "proxy1", "connection refused");
         fs.record("upstream", "example.com:443", "proxy1", "connection refused");
         assert_eq!(fs.count(), 1);
-        assert_eq!(fs.list("")[0].count, 2);
+        let entry = &fs.list("")[0];
+        assert_eq!(entry.count, 2);
+        assert!(
+            !entry.last_seen.contains('.'),
+            "expected second-precision timestamp without subsecond digits: {}",
+            entry.last_seen
+        );
+        assert!(DateTime::parse_from_rfc3339(&entry.last_seen).is_ok());
 
         fs.flush().unwrap();
 
