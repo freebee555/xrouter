@@ -75,6 +75,7 @@ pub struct WebStatusResponse {
     pub faults: Vec<FaultEntry>,
     #[serde(rename = "configFiles")]
     pub config_files: HashMap<&'static str, String>,
+    pub dns: crate::dns::DnsStatsSnapshot,
 }
 
 pub fn format_go_duration(d: Duration) -> String {
@@ -150,6 +151,7 @@ pub fn build_web_status(state: &AppState) -> WebStatusResponse {
         runtime,
         faults,
         config_files,
+        dns: state.dns.snapshot(&state.config.dns),
     }
 }
 
@@ -473,6 +475,7 @@ async fn handle_set_rule(
     ) {
         Ok(site) => {
             state.pac.update_direct_list(&state.site_stat);
+            state.dns.remove_domain(&site);
             json_with_no_store(
                 StatusCode::OK,
                 serde_json::json!({
@@ -540,11 +543,22 @@ async fn handle_rulesets_update(State(state): State<Arc<AppState>>) -> Response 
             }),
         );
     }
+    state.dns.clear_cache();
     json_with_no_store(
         StatusCode::OK,
         serde_json::json!({
             "ok": true,
             "ruleSets": statuses,
+        }),
+    )
+}
+
+async fn handle_clear_dns_cache(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    state.dns.clear_cache();
+    json_with_no_store(
+        StatusCode::OK,
+        serde_json::json!({
+            "ok": true,
         }),
     )
 }
@@ -799,6 +813,7 @@ pub fn build_web_router(state: Arc<AppState>) -> Router {
         .route("/api/reset-traffic", post(handle_reset_traffic))
         .route("/api/faults", get(handle_faults))
         .route("/api/clear-faults", post(handle_clear_faults))
+        .route("/api/dns/clear-cache", post(handle_clear_dns_cache))
         .route("/api/diagnose", get(handle_diagnose))
         .layer(middleware::from_fn(csrf_post_middleware))
         .layer(middleware::from_fn_with_state(

@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::dns::router::{decide_dns_route, select_servers_for_plan, DnsUpstreamGroup};
+use crate::dns::upstream::resolve_effective_detour;
 use crate::error::{CowError, Result};
 use crate::route::decision::{decide_initial_route, RouteMode};
 use crate::ruleset::RuleSetMatchDetail;
@@ -31,6 +33,10 @@ pub struct RouteDiagnosis {
     pub would_race: bool,
     #[serde(rename = "matchedSets")]
     pub matched_sets: Vec<RuleSetMatchDetail>,
+    #[serde(rename = "dnsGroup", default, skip_serializing_if = "String::is_empty")]
+    pub dns_group: String,
+    #[serde(rename = "dnsUpstreams", default, skip_serializing_if = "Vec::is_empty")]
+    pub dns_upstreams: Vec<String>,
 }
 
 pub fn diagnose_route(
@@ -130,6 +136,35 @@ pub fn diagnose_route(
         && !state.config.race_delay.is_zero()
         && !vc.is_confirmed_direct();
 
+    let (dns_group, dns_upstreams) = if state.config.dns.enabled {
+        let plan = decide_dns_route(state, &url.host);
+        let (servers, selected_group) =
+            select_servers_for_plan(&state.config.dns, &plan, state.config.always_proxy);
+        let group_label = if plan.group == DnsUpstreamGroup::Block {
+            "block".to_string()
+        } else if selected_group != plan.group.as_str() {
+            format!("{} -> {}", plan.group.as_str(), selected_group)
+        } else {
+            selected_group.to_string()
+        };
+        let upstreams = servers
+            .iter()
+            .map(|srv| {
+                let eff = resolve_effective_detour(
+                    srv,
+                    plan.group,
+                    &plan.rule_proxy_name,
+                    state.config.always_proxy,
+                    has_parent,
+                );
+                format!("{} (detour: {})", srv.raw_address, eff.label())
+            })
+            .collect();
+        (group_label, upstreams)
+    } else {
+        (String::new(), Vec::new())
+    };
+
     Ok(RouteDiagnosis {
         target: url.host_port,
         host: url.host,
@@ -144,5 +179,7 @@ pub fn diagnose_route(
         port_allowed,
         would_race,
         matched_sets,
+        dns_group,
+        dns_upstreams,
     })
 }

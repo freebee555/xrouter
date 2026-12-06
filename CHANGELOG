@@ -1,3 +1,10 @@
+1.2.0 (2026-12-06)
+- feat(dns): add built-in dual-protocol (UDP + TCP) local DNS server configurable via modular `"dns"` section in `config.json` (`listen` supporting IPv4/IPv6 such as `0.0.0.0`, `127.0.0.1`, `::`, custom `port`, `protocols`, `timeout`, `blockResponse`, `bootstrap`).
+- feat(dns): support `direct`, `proxy`, and `default` upstream DNS server groups across `https://` (DoH), `tls://` (DoT), `tcp://`, and `udp://`, with per-server `detour` (`direct`, `proxy`, named proxy, or `follow`) and `sni`/`serverName`.
+- feat(dns): enforce strict anti-DNS-leak routing aligned with proxy rules (`direct` / `blocked` / `ruleSet` / `alwaysProxy`), never falling back to `direct` or `/etc/resolv.conf` for proxied domains, stripping EDNS Client Subnet on proxy queries, and returning `SERVFAIL` on proxy upstream failure.
+- feat(dns): add LRU + Singleflight DNS cache with `minTtl`/`maxTtl`/`negativeTtl`, `serveStale`, remaining-TTL rewrite, and automatic invalidation on rule reload/edit.
+- feat(web,cli): expose DNS stats, route diagnosis (`dnsGroup` / `dnsUpstreams`), and `/api/dns/clear-cache` in Web UI, and add DNS config/listener validations in `xrouter check` and `xrouter doctor`.
+
 1.1.0 (2026-12-06)
     * WebUI 7-day persistent login via HMAC-SHA256 signed HttpOnly cookie, built-in login overlay, and logout button (configurable via web.sessionTtl, default 7d; Basic Auth remains supported)
     * Modular JSON/JSONC configuration (`config.json`) split into 8 clear top-level sections (`inbounds`, `outbounds`, `routing`, `tproxy`, `auth`, `web`, `storage`, `runtime`) with strict unknown-field checking

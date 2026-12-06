@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::auth::AuthManager;
 use crate::cli::args::CheckArgs;
 use crate::config::parser::parse_config_file;
-use crate::config::{is_proxy_rule_action, ListenConfig};
+use crate::config::{is_proxy_rule_action, DnsProto, ListenConfig, ParentKind};
 use crate::route::sitestat::read_user_site_lists;
 use crate::ruleset::{
     parse_ruleset_bytes, read_file_limited, rule_cache_file_path, CompiledRuleSet,
@@ -169,6 +169,131 @@ pub fn run_config_check(rc_path: &str) -> CheckReport {
             "web",
             format!("web dashboard configured on {}", cfg.web_addr),
         );
+    }
+
+    if cfg.dns.enabled {
+        let dns_label = cfg.dns.listen_label();
+        match cfg.dns.listen_addr() {
+            Ok(dns_sa) => {
+                if cfg.listens.iter().any(|l| l.addr() == dns_label)
+                    || (!cfg.web_addr.is_empty() && cfg.web_addr == dns_label)
+                {
+                    report.add_error(
+                        "dns",
+                        format!("dns listen {dns_label} conflicts with proxy/web listener"),
+                    );
+                }
+                let total_servers = cfg.dns.servers.direct.len()
+                    + cfg.dns.servers.proxy.len()
+                    + cfg.dns.servers.default.len();
+                if total_servers == 0 {
+                    report.add_error(
+                        "dns",
+                        "dns.enabled is true but no upstream servers are configured",
+                    );
+                }
+                let has_socks5_parent = cfg.parents.iter().any(|p| p.kind == ParentKind::Socks5);
+                for (group, servers) in [
+                    ("direct", &cfg.dns.servers.direct),
+                    ("proxy", &cfg.dns.servers.proxy),
+                    ("default", &cfg.dns.servers.default),
+                ] {
+                    for srv in servers {
+                        let detour = srv.detour.as_str();
+                        if detour == "direct" {
+                            if group == "proxy" {
+                                report.add_warn(
+                                    "dns",
+                                    format!(
+                                        "DNS leak risk: dns.servers.proxy entry {} uses detour \"direct\"",
+                                        srv.raw_address
+                                    ),
+                                );
+                            }
+                        } else if detour == "proxy" || detour == "follow" {
+                            if parents.empty() {
+                                report.add_warn(
+                                    "dns",
+                                    format!(
+                                        "dns.servers.{group} entry {} uses detour \"{detour}\" without default parent proxies",
+                                        srv.raw_address
+                                    ),
+                                );
+                            } else if srv.proto == DnsProto::Udp && !has_socks5_parent {
+                                report.add_error(
+                                    "dns",
+                                    format!(
+                                        "dns.servers.{group} entry {} uses UDP over \"{detour}\", which requires a SOCKS5 parent proxy",
+                                        srv.raw_address
+                                    ),
+                                );
+                            }
+                        } else if !detour.is_empty() {
+                            match parents.resolve_rule_proxy(detour) {
+                                Ok(pwf) => {
+                                    if srv.proto == DnsProto::Udp
+                                        && matches!(pwf.proxy, ParentProxyImpl::Http(_))
+                                    {
+                                        report.add_error(
+                                            "dns",
+                                            format!(
+                                                "dns.servers.{group} entry {} uses UDP with HTTP proxy detour \"{detour}\" (SOCKS5 required)",
+                                                srv.raw_address
+                                            ),
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    report.add_error(
+                                        "dns",
+                                        format!(
+                                            "dns.servers.{group} entry {} references unknown proxy \"{detour}\": {e}",
+                                            srv.raw_address
+                                        ),
+                                    );
+                                }
+                            }
+                        } else if group == "proxy" {
+                            if parents.empty() {
+                                report.add_warn(
+                                    "dns",
+                                    format!(
+                                        "dns.servers.proxy entry {} has no parent proxies configured",
+                                        srv.raw_address
+                                    ),
+                                );
+                            } else if srv.proto == DnsProto::Udp && !has_socks5_parent {
+                                report.add_error(
+                                    "dns",
+                                    format!(
+                                        "dns.servers.proxy entry {} uses UDP over proxy, which requires a SOCKS5 parent proxy",
+                                        srv.raw_address
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+                let mut dns_protos = Vec::new();
+                if cfg.dns.enable_udp {
+                    dns_protos.push("udp");
+                }
+                if cfg.dns.enable_tcp {
+                    dns_protos.push("tcp");
+                }
+                report.add_ok(
+                    "dns",
+                    format!(
+                        "built-in DNS configured on {} ({})",
+                        dns_sa,
+                        dns_protos.join(",")
+                    ),
+                );
+            }
+            Err(e) => {
+                report.add_error("dns", format!("invalid dns listen {dns_label}: {e}"));
+            }
+        }
     }
 
     let has_default_parent = !parents.empty();

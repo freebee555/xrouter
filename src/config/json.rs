@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
+use std::net::IpAddr;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -8,9 +9,10 @@ use crate::config::parser::{
     parse_parent_proxy_url,
 };
 use crate::config::{
-    format_go_duration, parse_go_duration, parse_port_allow_entry, parse_proxy_name,
-    parse_rule_action, Config, ListenConfig, ParentKind, ParentProxyConfig, PortRange,
-    RuleSetConfig, DEFAULT_TUNNEL_ALLOWED_PORTS,
+    format_go_duration, parse_dns_server_address, parse_go_duration, parse_port_allow_entry,
+    parse_proxy_name, parse_rule_action, Config, DnsBlockResponse, DnsCacheConfig, DnsConfig,
+    DnsProto, DnsServerConfig, DnsServersConfig, ListenConfig, ParentKind, ParentProxyConfig,
+    PortRange, RuleSetConfig, DEFAULT_DNS_PORT, DEFAULT_TUNNEL_ALLOWED_PORTS,
 };
 use crate::error::{CowError, Result};
 use crate::url::{check_server_addr, expand_tilde, is_file_exists, split_host_port};
@@ -152,6 +154,67 @@ pub struct JsonRuntime {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct JsonDnsServer {
+    pub address: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detour: String,
+    #[serde(alias = "sni", default, skip_serializing_if = "String::is_empty")]
+    pub server_name: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct JsonDnsServers {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub default: Vec<JsonDnsServer>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proxy: Vec<JsonDnsServer>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub direct: Vec<JsonDnsServer>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct JsonDnsCache {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_ttl: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_ttl: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub negative_ttl: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serve_stale: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct JsonDns {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protocols: Vec<String>,
+    #[serde(default)]
+    pub servers: JsonDnsServers,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bootstrap: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_response: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<JsonDnsCache>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct JsonConfig {
     #[serde(default)]
     pub inbounds: Vec<JsonInbound>,
@@ -169,6 +232,8 @@ pub struct JsonConfig {
     pub storage: JsonStorage,
     #[serde(default)]
     pub runtime: JsonRuntime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<JsonDns>,
 }
 
 /// Strips JSONC `//` line comments, `/* ... */` block comments, and trailing commas
@@ -632,6 +697,170 @@ pub fn parse_json_config_str(content: &str, cfg: &mut Config, cmd_has_listen: bo
         cfg.log_file = expand_tilde(s.trim());
     }
 
+    if let Some(ref jdns) = jc.dns {
+        parse_json_dns(jdns, &mut cfg.dns)?;
+    }
+
+    Ok(())
+}
+
+fn parse_dns_server_list(list: &[JsonDnsServer], group: &str) -> Result<Vec<DnsServerConfig>> {
+    let mut out = Vec::with_capacity(list.len());
+    for item in list {
+        let addr = item.address.trim();
+        if addr.is_empty() {
+            return Err(CowError::Config(format!(
+                "dns.servers.{group} contains an entry with empty address"
+            )));
+        }
+        let (proto, host, port, path) = parse_dns_server_address(addr)?;
+        let detour_raw = item.detour.trim().to_ascii_lowercase();
+        let detour = if detour_raw.is_empty() {
+            String::new()
+        } else if detour_raw == "direct" || detour_raw == "follow" {
+            detour_raw
+        } else if let Some((norm, _)) = parse_proxy_name(&detour_raw) {
+            norm
+        } else {
+            return Err(CowError::Config(format!(
+                "dns.servers.{group} invalid detour {:?} (expected direct, proxy, proxyN, or follow)",
+                item.detour
+            )));
+        };
+        out.push(DnsServerConfig {
+            proto,
+            raw_address: addr.to_string(),
+            host,
+            port,
+            path,
+            server_name: item.server_name.trim().to_string(),
+            detour,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_json_dns(jdns: &JsonDns, dns: &mut DnsConfig) -> Result<()> {
+    dns.enabled = jdns.enabled;
+    if let Some(ref l) = jdns.listen {
+        let t = l.trim();
+        if !t.is_empty() {
+            dns.listen = t.to_string();
+        }
+    }
+    if let Some(p) = jdns.port {
+        if p == 0 {
+            return Err(CowError::Config("dns.port must be between 1 and 65535".into()));
+        }
+        dns.port = p;
+    } else if dns.port == 0 {
+        dns.port = DEFAULT_DNS_PORT;
+    }
+
+    if !jdns.protocols.is_empty() {
+        dns.enable_udp = false;
+        dns.enable_tcp = false;
+        for proto in &jdns.protocols {
+            match proto.trim().to_ascii_lowercase().as_str() {
+                "udp" => dns.enable_udp = true,
+                "tcp" => dns.enable_tcp = true,
+                other => {
+                    return Err(CowError::Config(format!(
+                        "unsupported dns protocol {other:?} (expected udp or tcp)"
+                    )));
+                }
+            }
+        }
+        if !dns.enable_udp && !dns.enable_tcp {
+            return Err(CowError::Config(
+                "dns.protocols must include at least one of udp or tcp".into(),
+            ));
+        }
+    }
+
+    dns.servers = DnsServersConfig {
+        default: parse_dns_server_list(&jdns.servers.default, "default")?,
+        proxy: parse_dns_server_list(&jdns.servers.proxy, "proxy")?,
+        direct: parse_dns_server_list(&jdns.servers.direct, "direct")?,
+    };
+
+    if let Some(ref bs) = jdns.bootstrap {
+        let t = bs.trim();
+        if !t.is_empty() {
+            let normalized = if t.contains("://") {
+                t.to_string()
+            } else {
+                format!("udp://{t}")
+            };
+            let (proto, host, _, _) = parse_dns_server_address(&normalized)?;
+            if !matches!(proto, DnsProto::Udp | DnsProto::Tcp) {
+                return Err(CowError::Config(
+                    "dns.bootstrap must use udp:// or tcp://".into(),
+                ));
+            }
+            if host.parse::<IpAddr>().is_err() {
+                return Err(CowError::Config(format!(
+                    "dns.bootstrap host must be an IP address, got {host:?}"
+                )));
+            }
+            dns.bootstrap = normalized;
+        }
+    }
+
+    if let Some(ref to) = jdns.timeout {
+        let d = parse_go_duration(to)?;
+        if d.is_zero() {
+            return Err(CowError::Config("dns.timeout must be > 0".into()));
+        }
+        dns.timeout = d;
+    }
+
+    if let Some(ref br) = jdns.block_response {
+        match br.trim().to_ascii_lowercase().as_str() {
+            "" | "nxdomain" => dns.block_response = DnsBlockResponse::Nxdomain,
+            "zero" => dns.block_response = DnsBlockResponse::Zero,
+            other => {
+                return Err(CowError::Config(format!(
+                    "dns.blockResponse invalid {other:?} (expected nxdomain or zero)"
+                )));
+            }
+        }
+    }
+
+    if let Some(ref jc) = jdns.cache {
+        if let Some(en) = jc.enabled {
+            dns.cache.enabled = en;
+        }
+        if let Some(cap) = jc.capacity {
+            dns.cache.capacity = cap;
+        }
+        if let Some(ref min_s) = jc.min_ttl {
+            dns.cache.min_ttl = parse_go_duration(min_s)?;
+        }
+        if let Some(ref max_s) = jc.max_ttl {
+            dns.cache.max_ttl = parse_go_duration(max_s)?;
+        }
+        if let Some(ref neg_s) = jc.negative_ttl {
+            dns.cache.negative_ttl = parse_go_duration(neg_s)?;
+        }
+        if let Some(ss) = jc.serve_stale {
+            dns.cache.serve_stale = ss;
+        }
+        if dns.cache.min_ttl > dns.cache.max_ttl {
+            return Err(CowError::Config(
+                "dns.cache.minTtl cannot exceed dns.cache.maxTtl".into(),
+            ));
+        }
+    }
+
+    if dns.enabled {
+        let _ = dns.listen_addr()?;
+        if dns.servers.total_count() == 0 {
+            return Err(CowError::Config(
+                "dns.enabled = true requires at least one server in dns.servers (default, proxy, or direct)".into(),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -828,6 +1057,59 @@ pub fn config_to_json_string(cfg: &Config) -> Result<String> {
         },
     };
 
+    let dns = if cfg.dns.enabled || cfg.dns.servers.total_count() > 0 {
+        let to_json_srv = |list: &[DnsServerConfig]| -> Vec<JsonDnsServer> {
+            list.iter()
+                .map(|s| JsonDnsServer {
+                    address: s.raw_address.clone(),
+                    detour: s.detour.clone(),
+                    server_name: s.server_name.clone(),
+                })
+                .collect()
+        };
+        let mut protocols = Vec::new();
+        if cfg.dns.enable_udp {
+            protocols.push("udp".to_string());
+        }
+        if cfg.dns.enable_tcp {
+            protocols.push("tcp".to_string());
+        }
+        let default_cache = DnsCacheConfig::default();
+        let cache = if cfg.dns.cache != default_cache {
+            Some(JsonDnsCache {
+                enabled: Some(cfg.dns.cache.enabled),
+                capacity: Some(cfg.dns.cache.capacity),
+                min_ttl: Some(format_go_duration(cfg.dns.cache.min_ttl)),
+                max_ttl: Some(format_go_duration(cfg.dns.cache.max_ttl)),
+                negative_ttl: Some(format_go_duration(cfg.dns.cache.negative_ttl)),
+                serve_stale: Some(cfg.dns.cache.serve_stale),
+            })
+        } else {
+            None
+        };
+        Some(JsonDns {
+            enabled: cfg.dns.enabled,
+            listen: Some(cfg.dns.listen.clone()),
+            port: Some(cfg.dns.port),
+            protocols,
+            servers: JsonDnsServers {
+                default: to_json_srv(&cfg.dns.servers.default),
+                proxy: to_json_srv(&cfg.dns.servers.proxy),
+                direct: to_json_srv(&cfg.dns.servers.direct),
+            },
+            bootstrap: if cfg.dns.bootstrap.is_empty() {
+                None
+            } else {
+                Some(cfg.dns.bootstrap.clone())
+            },
+            timeout: Some(format_go_duration(cfg.dns.timeout)),
+            block_response: Some(cfg.dns.block_response.as_str().to_string()),
+            cache,
+        })
+    } else {
+        None
+    };
+
     let jc = JsonConfig {
         inbounds,
         outbounds,
@@ -837,6 +1119,7 @@ pub fn config_to_json_string(cfg: &Config) -> Result<String> {
         web,
         storage,
         runtime,
+        dns,
     };
 
     serde_json::to_string_pretty(&jc)
@@ -997,5 +1280,70 @@ mod tests {
         assert_eq!(p1.config.web_session_ttl, p2.config.web_session_ttl);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_parse_json_dns_module() {
+        let raw = r#"{
+            "inbounds": [{ "type": "mixed", "listen": "127.0.0.1:7777" }],
+            "outbounds": {
+                "default": ["socks5://127.0.0.1:1080"],
+                "named": { "proxy2": "socks5://127.0.0.1:1182" }
+            },
+            "dns": {
+                "enabled": true,
+                "listen": "::",
+                "port": 5353,
+                "protocols": ["udp", "tcp"],
+                "servers": {
+                    "direct": [{ "address": "https://223.5.5.5/dns-query", "detour": "direct" }],
+                    "proxy": [{ "address": "tls://dns.google:853", "detour": "follow", "sni": "dns.google" }],
+                    "default": [{ "address": "tcp://8.8.8.8", "detour": "proxy2" }]
+                },
+                "bootstrap": "223.5.5.5:53",
+                "timeout": "4s",
+                "blockResponse": "zero",
+                "cache": {
+                    "enabled": true,
+                    "capacity": 2048,
+                    "minTtl": "30s",
+                    "maxTtl": "12h",
+                    "negativeTtl": "45s",
+                    "serveStale": false
+                }
+            }
+        }"#;
+
+        let mut cfg = Config::default();
+        parse_json_config_str(raw, &mut cfg, false).unwrap();
+        assert!(cfg.dns.enabled);
+        assert_eq!(cfg.dns.listen_addr().unwrap().to_string(), "[::]:5353");
+        assert!(cfg.dns.enable_udp && cfg.dns.enable_tcp);
+        assert_eq!(cfg.dns.servers.direct[0].proto, DnsProto::Https);
+        assert_eq!(cfg.dns.servers.direct[0].path, "/dns-query");
+        assert_eq!(cfg.dns.servers.proxy[0].proto, DnsProto::Tls);
+        assert_eq!(cfg.dns.servers.proxy[0].detour, "follow");
+        assert_eq!(cfg.dns.servers.proxy[0].server_name, "dns.google");
+        assert_eq!(cfg.dns.servers.default[0].port, 53);
+        assert_eq!(cfg.dns.servers.default[0].detour, "proxy2");
+        assert_eq!(cfg.dns.bootstrap, "udp://223.5.5.5:53");
+        assert_eq!(cfg.dns.block_response, DnsBlockResponse::Zero);
+        assert_eq!(cfg.dns.cache.capacity, 2048);
+        assert!(!cfg.dns.cache.serve_stale);
+
+        // Invalid detour rejected
+        let mut bad = Config::default();
+        assert!(parse_json_config_str(
+            r#"{"dns":{"enabled":true,"servers":{"default":[{"address":"udp://1.1.1.1","detour":"bad"}]}}}"#,
+            &mut bad,
+            false
+        ).is_err());
+
+        // Invalid protocol rejected
+        assert!(parse_json_config_str(
+            r#"{"dns":{"enabled":true,"protocols":["quic"],"servers":{"default":[{"address":"udp://1.1.1.1"}]}}}"#,
+            &mut bad,
+            false
+        ).is_err());
     }
 }

@@ -234,6 +234,14 @@
       <div class="kv"><span>UDP 丢包 / 回包失败</span><span id="rtUdpErrVal" class="mono">0 / 0</span></div>
       <div class="kv"><span>Accept 异常 / 限流拒绝</span><span id="rtTcpErrVal" class="mono">0 / 0</span></div>
     </div>
+
+    <div class="card" id="dnsCard" style="display:none">
+      <h2>内置分流 DNS <button id="clearDnsCacheBtn" class="btn-sm">清空缓存</button></h2>
+      <div class="kv"><span>监听地址 / 协议</span><span id="dnsListenVal" class="mono">-</span></div>
+      <div class="kv"><span>查询总数 / 缓存命中</span><span id="dnsCacheVal" class="mono">0 · 命中 0% (0 条)</span></div>
+      <div class="kv"><span>直连 / 代理 / 默认组</span><span id="dnsRouteVal" class="mono">0 / 0 / 0</span></div>
+      <div class="kv"><span>拦截 / 失败查询</span><span id="dnsErrVal" class="mono">0 / 0</span></div>
+    </div>
   </div>
 
   <div class="override-bar">
@@ -562,6 +570,28 @@
     const rejErr = rt.tcpRejectedClients || 0;
     tcpErrEl.textContent = accErr + ' / ' + rejErr;
     tcpErrEl.style.color = (accErr > 0 || rejErr > 0) ? 'var(--amber)' : '';
+
+    const dns = st.dns || {};
+    const dnsCard = $('dnsCard');
+    if (dns.enabled) {
+      dnsCard.style.display = '';
+      const protos = (dns.protocols || []).map(p => String(p).toUpperCase()).join('/');
+      $('dnsListenVal').textContent = (dns.listen || '-') + (protos ? ' (' + protos + ')' : '');
+      const totalQ = dns.totalQueries || 0;
+      const cacheHits = dns.cacheHits || 0;
+      const cacheMisses = dns.cacheMisses || 0;
+      const lookups = cacheHits + cacheMisses;
+      const hitPct = lookups > 0 ? Math.round((cacheHits * 100) / lookups) : 0;
+      $('dnsCacheVal').textContent = totalQ + ' · 命中 ' + hitPct + '% (' + (dns.cacheEntries || 0) + ' 条)';
+      $('dnsRouteVal').textContent = (dns.directQueries || 0) + ' / ' + (dns.proxyQueries || 0) + ' / ' + (dns.defaultQueries || 0);
+      const dnsErrEl = $('dnsErrVal');
+      const blockedQ = dns.blockedQueries || 0;
+      const failedQ = dns.failedQueries || 0;
+      dnsErrEl.textContent = blockedQ + ' / ' + failedQ;
+      dnsErrEl.style.color = failedQ > 0 ? 'var(--red)' : '';
+    } else {
+      dnsCard.style.display = 'none';
+    }
 
     $('faultFileVal').textContent = (st.configFiles && st.configFiles.faultFile) || '-';
     const allFaults = st.faults || [];
@@ -908,6 +938,14 @@
     flagsSpan.textContent = '端口放行: ' + (d.portAllowed ? '是' : '否') + ' · 错峰竞速: ' + (d.wouldRace ? '是' : '否');
     addKV('运行约束', flagsSpan);
 
+    if (d.dnsGroup) {
+      const dnsSpan = document.createElement('span');
+      dnsSpan.className = 'mono';
+      const upstreams = (d.dnsUpstreams && d.dnsUpstreams.length > 0) ? (' · ' + d.dnsUpstreams.join(', ')) : '';
+      dnsSpan.textContent = d.dnsGroup + upstreams;
+      addKV('DNS 分流路径', dnsSpan);
+    }
+
     const matchBox = document.createElement('div');
     const mh = document.createElement('div');
     mh.style.margin = '6px 0';
@@ -953,6 +991,10 @@
   $('diagTarget').addEventListener('keydown', (e) => { if (e.key === 'Enter') runDiagnosis(); });
   $('resetTrafficBtn').addEventListener('click', async () => {
     try { await apiPost('/api/reset-traffic'); showToast('已清零流量统计'); await refreshAll(); }
+    catch (e) { showToast(e.message, true); }
+  });
+  $('clearDnsCacheBtn').addEventListener('click', async () => {
+    try { await apiPost('/api/dns/clear-cache'); showToast('已清空 DNS 缓存'); await refreshAll(); }
     catch (e) { showToast(e.message, true); }
   });
 

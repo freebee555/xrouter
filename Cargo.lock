@@ -1882,7 +1882,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xrouter"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1901,6 +1901,8 @@ dependencies = [
  "rand 0.8.8",
  "regex",
  "reqwest",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2",
@@ -1908,8 +1910,10 @@ dependencies = [
  "subtle",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "tracing-subscriber",
+ "webpki-roots",
 ]
 
 [[package]]

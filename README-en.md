@@ -2,7 +2,7 @@
 
 xRouter is an intelligent HTTP / SOCKS5 / Mixed / TPROXY routing proxy server built in Rust. It automatically detects unreachable or disrupted direct connections and dynamically routes only affected traffic through upstream proxies, paired with custom rulesets and an embedded Web diagnostics dashboard.
 
-Current version: V1.1 (`1.1.0`)
+Current version: V1.2 (`1.2.0`)
 
 ## Features
 
@@ -165,6 +165,46 @@ One domain per line:
 7. Repeated direct failures → route via parent proxy (with periodic low-frequency direct checks for recovery)
 
 xRouter treats connection resets, connection timeouts, first-byte read timeouts, and direct TLS handshake anomalies as indicators of direct-path disruption.
+
+## Built-in Anti-Leak Routing DNS (`dns` module)
+
+Enable the `"dns"` module in `config.json` to run a dual-protocol (**UDP + TCP**) local DNS server supporting `127.0.0.1`, `0.0.0.0`, `::`, and custom ports:
+
+```json
+"dns": {
+  "enabled": true,
+  "listen": "0.0.0.0",
+  "port": 53,
+  "protocols": ["udp", "tcp"],
+  "timeout": "3s",
+  "blockResponse": "nxdomain",
+  "bootstrap": "223.5.5.5:53",
+  "servers": {
+    "direct": [
+      { "address": "https://dns.alidns.com/dns-query", "detour": "direct" }
+    ],
+    "proxy": [
+      { "address": "https://dns.google/dns-query", "detour": "proxy" },
+      { "address": "tls://1.1.1.1:853", "sni": "cloudflare-dns.com", "detour": "proxy" }
+    ],
+    "default": [
+      { "address": "https://dns.alidns.com/dns-query", "detour": "direct" }
+    ]
+  },
+  "cache": {
+    "enabled": true,
+    "capacity": 4096,
+    "minTtl": "10s",
+    "maxTtl": "3600s",
+    "negativeTtl": "60s",
+    "serveStale": true
+  }
+}
+```
+
+- **Upstream protocols & per-server `detour`**: Supports `https://` (DoH), `tls://` (DoT), `tcp://`, and `udp://` with optional `sni`/`serverName`, `bootstrap` resolvers, and per-server `detour` (`"direct"`, `"proxy"`, a named proxy such as `"proxy1"`, or `"follow"` to follow the matched rule's named proxy).
+- **Strict anti-DNS-leak routing**: Shares routing evaluation (`direct`, `blocked`, `ruleSet`, `alwaysProxy`) with the proxy core. Proxied domains only query `servers.proxy` -> `servers.default`, **never fall back to `servers.direct` or `/etc/resolv.conf`**, strip EDNS Client Subnet (ECS) on proxy queries, and return `SERVFAIL` on upstream failure.
+- **DNS cache**: Built-in LRU cache with Singleflight request coalescing, automatic remaining-TTL rewrite, positive/negative caching, `serveStale`, and automatic invalidation on rule reloads or Web UI overrides.
 
 ## Tech stack
 

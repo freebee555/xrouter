@@ -19,6 +19,12 @@ pub const DEFAULT_RACE_DELAY: Duration = Duration::from_millis(500);
 pub const DEFAULT_TPROXY_SNIFF_TIMEOUT: Duration = Duration::from_millis(150);
 pub const DEFAULT_WEB_SESSION_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 pub const JSON_CONFIG_FNAME: &str = "config.json";
+pub const DEFAULT_DNS_PORT: u16 = 53;
+pub const DEFAULT_DNS_TIMEOUT: Duration = Duration::from_secs(5);
+pub const DEFAULT_DNS_CACHE_CAPACITY: usize = 4096;
+pub const DEFAULT_DNS_MIN_TTL: Duration = Duration::from_secs(60);
+pub const DEFAULT_DNS_MAX_TTL: Duration = Duration::from_secs(24 * 3600);
+pub const DEFAULT_DNS_NEGATIVE_TTL: Duration = Duration::from_secs(60);
 
 pub const DEFAULT_TUNNEL_ALLOWED_PORTS: &[&str] = &[
     "22", "80", "443", "873", "143", "220", "585", "993", "109", "110", "473", "995", "5222",
@@ -291,6 +297,231 @@ pub struct Config {
     pub tproxy_mark: i32,
     pub tproxy_sniff: bool,
     pub tproxy_sniff_timeout: Duration,
+
+    pub dns: DnsConfig,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DnsProto {
+    Udp,
+    Tcp,
+    Tls,
+    Https,
+}
+
+impl DnsProto {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DnsProto::Udp => "udp",
+            DnsProto::Tcp => "tcp",
+            DnsProto::Tls => "tls",
+            DnsProto::Https => "https",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsServerConfig {
+    pub proto: DnsProto,
+    pub raw_address: String,
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+    pub server_name: String,
+    pub detour: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DnsBlockResponse {
+    #[default]
+    Nxdomain,
+    Zero,
+}
+
+impl DnsBlockResponse {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DnsBlockResponse::Nxdomain => "nxdomain",
+            DnsBlockResponse::Zero => "zero",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsCacheConfig {
+    pub enabled: bool,
+    pub capacity: usize,
+    pub min_ttl: Duration,
+    pub max_ttl: Duration,
+    pub negative_ttl: Duration,
+    pub serve_stale: bool,
+}
+
+impl Default for DnsCacheConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            capacity: DEFAULT_DNS_CACHE_CAPACITY,
+            min_ttl: DEFAULT_DNS_MIN_TTL,
+            max_ttl: DEFAULT_DNS_MAX_TTL,
+            negative_ttl: DEFAULT_DNS_NEGATIVE_TTL,
+            serve_stale: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DnsServersConfig {
+    pub default: Vec<DnsServerConfig>,
+    pub proxy: Vec<DnsServerConfig>,
+    pub direct: Vec<DnsServerConfig>,
+}
+
+impl DnsServersConfig {
+    pub fn total_count(&self) -> usize {
+        self.default.len() + self.proxy.len() + self.direct.len()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsConfig {
+    pub enabled: bool,
+    pub listen: String,
+    pub port: u16,
+    pub enable_udp: bool,
+    pub enable_tcp: bool,
+    pub servers: DnsServersConfig,
+    pub bootstrap: String,
+    pub timeout: Duration,
+    pub block_response: DnsBlockResponse,
+    pub cache: DnsCacheConfig,
+}
+
+impl Default for DnsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen: "127.0.0.1".to_string(),
+            port: DEFAULT_DNS_PORT,
+            enable_udp: true,
+            enable_tcp: true,
+            servers: DnsServersConfig::default(),
+            bootstrap: String::new(),
+            timeout: DEFAULT_DNS_TIMEOUT,
+            block_response: DnsBlockResponse::Nxdomain,
+            cache: DnsCacheConfig::default(),
+        }
+    }
+}
+
+impl DnsConfig {
+    pub fn listen_addr(&self) -> Result<std::net::SocketAddr> {
+        let raw = self.listen.trim();
+        let port = if self.port == 0 {
+            DEFAULT_DNS_PORT
+        } else {
+            self.port
+        };
+        if raw.is_empty() {
+            return Ok(std::net::SocketAddr::new(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                port,
+            ));
+        }
+        if let Ok(sa) = raw.parse::<std::net::SocketAddr>() {
+            return Ok(sa);
+        }
+        let clean = raw.trim_start_matches('[').trim_end_matches(']');
+        if let Ok(ip) = clean.parse::<std::net::IpAddr>() {
+            return Ok(std::net::SocketAddr::new(ip, port));
+        }
+        Err(CowError::Config(format!(
+            "invalid dns listen address {raw:?} (expected IP such as 0.0.0.0, 127.0.0.1, ::, or ip:port)"
+        )))
+    }
+
+    pub fn listen_label(&self) -> String {
+        match self.listen_addr() {
+            Ok(sa) => sa.to_string(),
+            Err(_) => format!("{}:{}", self.listen, self.port),
+        }
+    }
+}
+
+pub fn parse_dns_server_address(raw: &str) -> Result<(DnsProto, String, u16, String)> {
+    let s = raw.trim();
+    let Some((scheme, rest)) = s.split_once("://") else {
+        return Err(CowError::Config(format!(
+            "dns server {raw:?} must include scheme (udp://, tcp://, tls://, or https://)"
+        )));
+    };
+    let proto = match scheme.to_ascii_lowercase().as_str() {
+        "udp" => DnsProto::Udp,
+        "tcp" => DnsProto::Tcp,
+        "tls" => DnsProto::Tls,
+        "https" => DnsProto::Https,
+        _ => {
+            return Err(CowError::Config(format!(
+                "unsupported dns protocol {scheme:?} in {raw:?}"
+            )))
+        }
+    };
+    let default_port = match proto {
+        DnsProto::Udp | DnsProto::Tcp => 53,
+        DnsProto::Tls => 853,
+        DnsProto::Https => 443,
+    };
+
+    let (authority, path_raw) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let path = match proto {
+        DnsProto::Https => {
+            if path_raw.is_empty() || path_raw == "/" {
+                "/dns-query".to_string()
+            } else {
+                path_raw.to_string()
+            }
+        }
+        _ => {
+            if !path_raw.is_empty() && path_raw != "/" {
+                return Err(CowError::Config(format!(
+                    "dns server path not supported for {}://: {raw:?}",
+                    proto.as_str()
+                )));
+            }
+            String::new()
+        }
+    };
+
+    let auth = authority.trim();
+    if auth.is_empty() {
+        return Err(CowError::Config(format!("empty host in dns server {raw:?}")));
+    }
+
+    let (host, port) = if auth.starts_with('[') {
+        if let Some((h, p_str)) = crate::url::split_host_port(auth) {
+            let p = parse_port_number(&p_str)?;
+            (h.trim_start_matches('[').trim_end_matches(']').to_string(), p)
+        } else if auth.ends_with(']') {
+            (auth[1..auth.len() - 1].to_string(), default_port)
+        } else {
+            return Err(CowError::Config(format!("invalid IPv6 host in dns server {raw:?}")));
+        }
+    } else if auth.matches(':').count() == 1 {
+        let (h, p_str) = crate::url::split_host_port(auth)
+            .ok_or_else(|| CowError::Config(format!("invalid dns server address {raw:?}")))?;
+        let p = parse_port_number(&p_str)?;
+        (h, p)
+    } else {
+        (auth.to_string(), default_port)
+    };
+
+    if host.is_empty() {
+        return Err(CowError::Config(format!("empty host in dns server {raw:?}")));
+    }
+    Ok((proto, host, port, path))
 }
 
 impl Default for Config {
@@ -357,6 +588,7 @@ impl Config {
             tproxy_mark: 0,
             tproxy_sniff: true,
             tproxy_sniff_timeout: DEFAULT_TPROXY_SNIFF_TIMEOUT,
+            dns: DnsConfig::default(),
         }
     }
 

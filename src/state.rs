@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use crate::auth::AuthManager;
 use crate::config::Config;
+use crate::dns::DnsService;
 use crate::error::Result;
 use crate::observability::events::EventRing;
 use crate::observability::faults::FaultStore;
@@ -32,6 +33,7 @@ pub struct AppState {
     pub events: Arc<EventRing>,
     pub health: Arc<RuntimeHealth>,
     pub faults: Arc<FaultStore>,
+    pub dns: Arc<DnsService>,
     pub self_listen_hosts: HashSet<String>,
 }
 
@@ -55,6 +57,7 @@ impl AppState {
         rules.load_initial(&cfg.rule_sets, &cfg.rule_cache_dir);
 
         let timeouts = Arc::new(TimeoutEstimator::from_config(&cfg));
+        let dns = Arc::new(DnsService::new(&cfg.dns));
         let self_listen_hosts = compute_self_listen_hosts(&cfg);
 
         Ok(Arc::new(Self {
@@ -71,6 +74,7 @@ impl AppState {
             events: Arc::new(EventRing::new(200)),
             health: Arc::new(RuntimeHealth::new()),
             faults,
+            dns,
             self_listen_hosts,
         }))
     }
@@ -86,6 +90,7 @@ impl AppState {
             self.conn_pool.close_all();
         }
         self.pac.update_direct_list(&self.site_stat);
+        self.dns.clear_cache();
         self.conn_pool.close_all();
         tracing::info!("reloaded direct/blocked domain rules");
     }

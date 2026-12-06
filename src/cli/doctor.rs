@@ -567,6 +567,67 @@ fn doctor_check_listeners(cfg: &Config, report: &mut DoctorReport) {
             }
         }
     }
+
+    if cfg.dns.enabled {
+        match cfg.dns.listen_addr() {
+            Ok(sa) => {
+                if cfg.dns.enable_udp {
+                    match std::net::UdpSocket::bind(sa) {
+                        Ok(_) => report.add(DoctorCheck {
+                            name: "listen:dns-udp".to_string(),
+                            status: "PASS".to_string(),
+                            detail: format!("DNS UDP listener {sa} bindable"),
+                            hint: String::new(),
+                        }),
+                        Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+                            report.add(DoctorCheck {
+                                name: "listen:dns-udp".to_string(),
+                                status: "WARN".to_string(),
+                                detail: format!("DNS UDP {sa} already in use"),
+                                hint: String::new(),
+                            });
+                        }
+                        Err(err) => report.add(DoctorCheck {
+                            name: "listen:dns-udp".to_string(),
+                            status: "FAIL".to_string(),
+                            detail: format!("cannot bind DNS UDP {sa}: {err}"),
+                            hint: String::new(),
+                        }),
+                    }
+                }
+                if cfg.dns.enable_tcp {
+                    match std::net::TcpListener::bind(sa) {
+                        Ok(_) => report.add(DoctorCheck {
+                            name: "listen:dns-tcp".to_string(),
+                            status: "PASS".to_string(),
+                            detail: format!("DNS TCP listener {sa} bindable"),
+                            hint: String::new(),
+                        }),
+                        Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+                            report.add(DoctorCheck {
+                                name: "listen:dns-tcp".to_string(),
+                                status: "WARN".to_string(),
+                                detail: format!("DNS TCP {sa} already in use"),
+                                hint: String::new(),
+                            });
+                        }
+                        Err(err) => report.add(DoctorCheck {
+                            name: "listen:dns-tcp".to_string(),
+                            status: "FAIL".to_string(),
+                            detail: format!("cannot bind DNS TCP {sa}: {err}"),
+                            hint: String::new(),
+                        }),
+                    }
+                }
+            }
+            Err(e) => report.add(DoctorCheck {
+                name: "listen:dns".to_string(),
+                status: "FAIL".to_string(),
+                detail: format!("invalid DNS listen {}: {e}", cfg.dns.listen_label()),
+                hint: String::new(),
+            }),
+        }
+    }
 }
 
 fn unmap_ip(ip: IpAddr) -> IpAddr {

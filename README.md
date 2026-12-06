@@ -2,7 +2,7 @@
 
 xRouter 是一个基于 Rust 构建的智能 HTTP / SOCKS5 / Mixed / TPROXY 路由代理服务器，能够自动识别直连受阻或不可达的站点，并仅对需要转发的流量动态调度上游代理，同时支持自定义规则集分流与内置 Web 状态诊断面板。
 
-当前版本：V1.1 (`1.1.0`)
+当前版本：V1.2 (`1.2.0`)
 
 ## 核心功能
 
@@ -199,6 +199,46 @@ table inet xrouter_tproxy {
 7. 连续直连失败达到阈值 → 优先走上游代理（并定期低频探测直连是否恢复）
 
 xRouter 将连接被重置、连接超时、首包读取超时、TLS 握手注入/异常告警识别为直连受阻信号。默认每 2 分钟对临时受阻域名允许复检直连，每 1 分钟动态校准网络超时阈值。
+
+## 内置防泄漏分流 DNS（`dns` 模块）
+
+在 `config.json` 中启用 `"dns"` 模块后，xRouter 可提供本地 **UDP + TCP 双协议** DNS 服务（支持 `127.0.0.1`、`0.0.0.0`、`::` 等监听地址与自定义端口）：
+
+```json
+"dns": {
+  "enabled": true,
+  "listen": "0.0.0.0",
+  "port": 53,
+  "protocols": ["udp", "tcp"],
+  "timeout": "3s",
+  "blockResponse": "nxdomain",
+  "bootstrap": "223.5.5.5:53",
+  "servers": {
+    "direct": [
+      { "address": "https://dns.alidns.com/dns-query", "detour": "direct" }
+    ],
+    "proxy": [
+      { "address": "https://dns.google/dns-query", "detour": "proxy" },
+      { "address": "tls://1.1.1.1:853", "sni": "cloudflare-dns.com", "detour": "proxy" }
+    ],
+    "default": [
+      { "address": "https://dns.alidns.com/dns-query", "detour": "direct" }
+    ]
+  },
+  "cache": {
+    "enabled": true,
+    "capacity": 4096,
+    "minTtl": "10s",
+    "maxTtl": "3600s",
+    "negativeTtl": "60s",
+    "serveStale": true
+  }
+}
+```
+
+- **多协议上游与独立 `detour`**：支持 `https://`（DoH）、`tls://`（DoT）、`tcp://`、`udp://`，支持指定 `sni` / `serverName`、`bootstrap` 解析与每条上游独立 `detour`（`"direct"`、`"proxy"`、命名代理如 `"proxy1"` 或 `"follow"` 跟随命中规则的命名代理）。
+- **严格防 DNS 泄漏**：与代理引擎共享 `direct` / `blocked` / `ruleSet` / `alwaysProxy` 规则判定。判定走代理的域名严格只查询 `servers.proxy` → `servers.default`，**绝不回退到 `servers.direct` 或系统 `/etc/resolv.conf`**，且自动剥离 EDNS Client Subnet（ECS），失败直接返回 `SERVFAIL`。
+- **高性能缓存**：内置 LRU + Singleflight 并发合并缓存，自动按剩余 TTL 递减改写响应包，支持正负缓存、`minTtl`/`maxTtl`/`negativeTtl` 与 `serveStale`，规则更新或 Web UI 纠偏后自动失效。
 
 ## 技术栈
 

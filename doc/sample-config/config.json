@@ -73,7 +73,38 @@
     "faultFile": ""
   },
 
-  // 8. 运行时参数
+  // 8. 内置防泄漏分流 DNS 服务（TCP + UDP 双协议、DoH/DoT/TCP/UDP 上游与缓存）
+  "dns": {
+    "enabled": false,
+    "listen": "127.0.0.1",
+    "port": 53,
+    "protocols": ["udp", "tcp"],
+    "timeout": "3s",
+    "blockResponse": "nxdomain",
+    "bootstrap": "223.5.5.5:53",
+    "servers": {
+      "direct": [
+        { "address": "https://dns.alidns.com/dns-query", "detour": "direct" }
+      ],
+      "proxy": [
+        { "address": "https://dns.google/dns-query", "detour": "proxy" },
+        { "address": "tls://1.1.1.1:853", "sni": "cloudflare-dns.com", "detour": "proxy" }
+      ],
+      "default": [
+        { "address": "https://dns.alidns.com/dns-query", "detour": "direct" }
+      ]
+    },
+    "cache": {
+      "enabled": true,
+      "capacity": 4096,
+      "minTtl": "10s",
+      "maxTtl": "3600s",
+      "negativeTtl": "60s",
+      "serveStale": true
+    }
+  },
+
+  // 9. 运行时参数
   "runtime": {
     "core": 2,
     "logFile": ""

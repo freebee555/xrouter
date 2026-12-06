@@ -13,6 +13,7 @@ use xrouter::config::get_default_rc_file;
 use xrouter::config::parser::parse_config_file;
 use xrouter::config::reload::watch_rule_files;
 use xrouter::config::{Config, ListenConfig};
+use xrouter::dns::serve_dns_server;
 use xrouter::inbound::http::serve_http_listener;
 use xrouter::inbound::mixed::serve_mixed_listener;
 use xrouter::inbound::socks5::serve_socks5_listener;
@@ -227,6 +228,14 @@ async fn run_proxy_server(state: Arc<AppState>, cfg: Config) {
         let sd = shutdown_rx.clone();
         listener_handles.push(tokio::spawn(async move {
             serve_web_dashboard(st, web_addr, sd).await;
+        }));
+    }
+
+    if cfg.dns.enabled {
+        let st = Arc::clone(&state);
+        let sd = shutdown_rx.clone();
+        listener_handles.push(tokio::spawn(async move {
+            serve_dns_server(st, sd).await;
         }));
     }
 

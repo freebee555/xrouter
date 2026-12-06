@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod cli;
 pub mod config;
+pub mod dns;
 pub mod error;
 pub mod inbound;
 pub mod observability;

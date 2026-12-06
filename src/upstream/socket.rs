@@ -1,7 +1,5 @@
 use std::io;
-#[cfg(any(target_os = "linux", test))]
-use std::net::{Ipv4Addr, Ipv6Addr};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -305,8 +303,7 @@ fn read_resolv_conf_nameservers() -> Vec<IpAddr> {
     out
 }
 
-#[cfg(any(target_os = "linux", test))]
-fn build_dns_query(host: &str, qtype: u16) -> Vec<u8> {
+pub fn build_dns_query(host: &str, qtype: u16) -> Vec<u8> {
     let mut pkt = Vec::with_capacity(64);
     let txid: u16 = rand::random();
     pkt.extend_from_slice(&txid.to_be_bytes());
@@ -328,7 +325,6 @@ fn build_dns_query(host: &str, qtype: u16) -> Vec<u8> {
     pkt
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn skip_dns_name(pkt: &[u8], mut pos: usize) -> Option<usize> {
     let mut jumps = 0;
     while pos < pkt.len() {
@@ -351,8 +347,7 @@ fn skip_dns_name(pkt: &[u8], mut pos: usize) -> Option<usize> {
     None
 }
 
-#[cfg(any(target_os = "linux", test))]
-fn parse_dns_ips(pkt: &[u8], out: &mut Vec<IpAddr>) {
+pub fn parse_dns_ips(pkt: &[u8], out: &mut Vec<IpAddr>) {
     if pkt.len() < 12 {
         return;
     }
