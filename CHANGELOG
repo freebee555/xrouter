@@ -1,3 +1,6 @@
+1.2.1 (2026-12-06)
+- fix(ruleset): replace `reqwest` in `src/ruleset/fetcher.rs` with built-in HTTP/HTTPS fetcher using `ParentManager::connect` + `connect_tcp_with_mark` + `tokio-rustls`. Ensures SOCKS5 parent proxies receive raw domain names (`ATYP=0x03`, `socks5h` remote resolution) instead of locally poisoned DNS results, applies `tproxyMark` (`SO_MARK`) to avoid Linux TPROXY `output` chain self-loops, fails over across all default parent proxies, and surfaces underlying TCP/TLS/HTTP failure causes.
+
 1.2.0 (2026-12-06)
 - feat(dns): add built-in dual-protocol (UDP + TCP) local DNS server configurable via modular `"dns"` section in `config.json` (`listen` supporting IPv4/IPv6 such as `0.0.0.0`, `127.0.0.1`, `::`, custom `port`, `protocols`, `timeout`, `blockResponse`, `bootstrap`).
 - feat(dns): support `direct`, `proxy`, and `default` upstream DNS server groups across `https://` (DoH), `tls://` (DoT), `tcp://`, and `udp://`, with per-server `detour` (`direct`, `proxy`, named proxy, or `follow`) and `sni`/`serverName`.

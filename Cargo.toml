@@ -1,6 +1,6 @@
 [package]
 name = "xrouter"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2021"
 license = "MIT"
 description = "xRouter smart HTTP/SOCKS5/Mixed/TPROXY routing proxy server"
@@ -19,7 +19,6 @@ socket2 = { version = "0.5", features = ["all"] }
 httparse = "1"
 bytes = "1"
 axum = "0.8"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "socks"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rustls-pki-types = "1"
@@ -46,3 +45,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "ansi"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "socks"] }
