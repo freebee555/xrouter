@@ -5,7 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/xrouter -rc /etc/xrouter/rc
+ExecStart=/usr/local/bin/xrouter -c /etc/xrouter/config.json
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=3

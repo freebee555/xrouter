@@ -3,17 +3,20 @@ pub mod diagnose;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
-use axum::extract::{ConnectInfo, Query, State};
-use axum::http::{header, HeaderMap, Method, Request, StatusCode};
+use axum::extract::{ConnectInfo, Extension, Query, State};
+use axum::http::{header, HeaderMap, Method, Request, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine;
+use hmac::{Hmac, Mac};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -29,6 +32,9 @@ use crate::upstream::ParentStatus;
 use crate::web::diagnose::diagnose_route;
 
 const WEB_UI_HTML: &[u8] = include_bytes!("../../web_ui.html");
+pub const WEB_SESSION_COOKIE: &str = "xrouter_session";
+const LOGIN_FAIL_LIMIT: u32 = 10;
+const LOGIN_FAIL_WINDOW: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct WebStatusResponse {
@@ -169,12 +175,203 @@ fn ct_eq(a: &str, b: &str) -> bool {
     a.len() == b.len() && bool::from(a.as_bytes().ct_eq(b.as_bytes()))
 }
 
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+#[derive(Debug, Default)]
+pub struct LoginRateLimiter {
+    failures: Mutex<HashMap<String, (u32, Instant)>>,
+}
+
+impl LoginRateLimiter {
+    pub fn is_limited(&self, ip: &str) -> bool {
+        let key = if ip.is_empty() { "unknown" } else { ip };
+        let now = Instant::now();
+        let mut map = self.failures.lock();
+        if let Some((cnt, start)) = map.get(key) {
+            if now.saturating_duration_since(*start) < LOGIN_FAIL_WINDOW {
+                return *cnt >= LOGIN_FAIL_LIMIT;
+            }
+            map.remove(key);
+        }
+        false
+    }
+
+    pub fn record_failure(&self, ip: &str) {
+        let key = if ip.is_empty() { "unknown" } else { ip };
+        let now = Instant::now();
+        let mut map = self.failures.lock();
+        if map.len() >= 1024 {
+            map.retain(|_, (_, s)| now.saturating_duration_since(*s) < LOGIN_FAIL_WINDOW);
+        }
+        match map.get_mut(key) {
+            Some((cnt, start)) if now.saturating_duration_since(*start) < LOGIN_FAIL_WINDOW => {
+                *cnt = cnt.saturating_add(1);
+            }
+            _ => {
+                map.insert(key.to_string(), (1, now));
+            }
+        }
+    }
+
+    pub fn record_success(&self, ip: &str) {
+        let key = if ip.is_empty() { "unknown" } else { ip };
+        self.failures.lock().remove(key);
+    }
+}
+
+fn derive_session_key(state: &AppState) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"xrouter-web-session-v1\0");
+    if !state.config.web_auth.is_empty() {
+        h.update(state.config.web_auth.as_bytes());
+    } else {
+        h.update(state.auth.session_key_material());
+    }
+    h.finalize().into()
+}
+
+pub fn issue_session_token(state: &AppState, username: &str, now_unix: i64) -> (String, i64) {
+    let ttl_secs = (state.config.web_session_ttl.as_secs() as i64).max(1);
+    let exp = now_unix.saturating_add(ttl_secs);
+    let payload = format!("{username}|{exp}");
+    let payload_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload.as_bytes());
+    let key = derive_session_key(state);
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&key).expect("HMAC key");
+    mac.update(payload_b64.as_bytes());
+    let sig_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+    (format!("{payload_b64}.{sig_b64}"), exp)
+}
+
+fn is_session_user_valid(state: &AppState, user: &str) -> bool {
+    if !state.config.web_auth.is_empty() {
+        let Some((expected_user, _)) = state.config.web_auth.split_once(':') else {
+            return false;
+        };
+        return ct_eq(user, expected_user);
+    }
+    if state.auth.required {
+        return state.auth.has_user(user);
+    }
+    false
+}
+
+pub fn verify_session_token(
+    state: &AppState,
+    token: &str,
+    now_unix: i64,
+) -> Option<(String, i64)> {
+    let (payload_b64, sig_b64) = token.trim().split_once('.')?;
+    if payload_b64.is_empty() || sig_b64.is_empty() {
+        return None;
+    }
+    let sig_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(sig_b64)
+        .ok()?;
+    let key = derive_session_key(state);
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&key).ok()?;
+    mac.update(payload_b64.as_bytes());
+    mac.verify_slice(&sig_bytes).ok()?;
+
+    let payload_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .ok()?;
+    let payload_str = String::from_utf8(payload_bytes).ok()?;
+    let (user, exp_str) = payload_str.rsplit_once('|')?;
+    let exp: i64 = exp_str.parse().ok()?;
+    if now_unix >= exp {
+        return None;
+    }
+    if !is_session_user_valid(state, user) {
+        return None;
+    }
+    Some((user.to_string(), exp))
+}
+
+pub fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
+    for val in headers.get_all(header::COOKIE) {
+        let Ok(raw) = val.to_str() else {
+            continue;
+        };
+        for pair in raw.split(';') {
+            let trimmed = pair.trim();
+            if let Some((k, v)) = trimmed.split_once('=') {
+                if k.trim() == WEB_SESSION_COOKIE {
+                    let tok = v.trim();
+                    if !tok.is_empty() {
+                        return Some(tok.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_request_https(headers: &HeaderMap, uri: &Uri) -> bool {
+    if uri.scheme_str() == Some("https") {
+        return true;
+    }
+    if let Some(proto) = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+    {
+        return proto
+            .split(',')
+            .any(|p| p.trim().eq_ignore_ascii_case("https"));
+    }
+    false
+}
+
+fn is_web_auth_required_for(state: &AppState, client_ip: &str) -> bool {
+    if !state.config.web_auth.is_empty() {
+        return true;
+    }
+    if state.auth.required {
+        return client_ip.is_empty() || !state.auth.auth_ip(client_ip);
+    }
+    false
+}
+
+fn verify_credentials(state: &AppState, user: &str, pass: &str) -> bool {
+    if !state.config.web_auth.is_empty() {
+        let Some((expected_user, expected_pass)) = state.config.web_auth.split_once(':') else {
+            return false;
+        };
+        return ct_eq(user, expected_user) && ct_eq(pass, expected_pass);
+    }
+    if state.auth.required {
+        return state.auth.auth_user_passwd_raw(user, pass, None, None);
+    }
+    false
+}
+
+fn resolve_authenticated_user(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Option<(String, Option<i64>)> {
+    if let Some(tok) = extract_session_cookie(headers) {
+        if let Some((user, exp)) = verify_session_token(state, &tok, now_unix_secs()) {
+            return Some((user, Some(exp)));
+        }
+    }
+    if let Some((u, p)) = parse_basic_auth(headers) {
+        if verify_credentials(state, &u, &p) {
+            return Some((u, None));
+        }
+    }
+    None
+}
+
 fn unauthorized_response() -> Response {
-    Response::builder()
-        .status(StatusCode::UNAUTHORIZED)
-        .header(header::WWW_AUTHENTICATE, r#"Basic realm="xRouter Dashboard""#)
-        .body(Body::from("Unauthorized"))
-        .unwrap_or_else(|_| StatusCode::UNAUTHORIZED.into_response())
+    json_with_no_store(
+        StatusCode::UNAUTHORIZED,
+        serde_json::json!({"error": "unauthorized"}),
+    )
 }
 
 async fn web_auth_middleware(
@@ -182,36 +379,29 @@ async fn web_auth_middleware(
     req: Request<Body>,
     next: Next,
 ) -> Response {
-    if !state.config.web_auth.is_empty() {
-        let Some((expected_user, expected_pass)) = state.config.web_auth.split_once(':') else {
-            return unauthorized_response();
-        };
-        let Some((u, p)) = parse_basic_auth(req.headers()) else {
-            return unauthorized_response();
-        };
-        if !ct_eq(&u, expected_user) || !ct_eq(&p, expected_pass) {
-            return unauthorized_response();
-        }
+    let path = req.uri().path();
+    let method = req.method();
+    if (method == Method::GET && (path == "/" || path == "/api/auth/me"))
+        || (method == Method::POST && (path == "/api/login" || path == "/api/logout"))
+    {
         return next.run(req).await;
     }
 
-    if state.auth.required {
-        let client_ip = req
-            .extensions()
-            .get::<ConnectInfo<SocketAddr>>()
-            .map(|ci| ci.0.ip().to_string())
-            .unwrap_or_default();
-        if client_ip.is_empty() || !state.auth.auth_ip(&client_ip) {
-            let Some((u, p)) = parse_basic_auth(req.headers()) else {
-                return unauthorized_response();
-            };
-            if !state.auth.auth_user_passwd_raw(&u, &p, None, None) {
-                return unauthorized_response();
-            }
-        }
+    let client_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip().to_string())
+        .unwrap_or_default();
+
+    if !is_web_auth_required_for(&state, &client_ip) {
+        return next.run(req).await;
     }
 
-    next.run(req).await
+    if resolve_authenticated_user(&state, req.headers()).is_some() {
+        return next.run(req).await;
+    }
+
+    unauthorized_response()
 }
 
 async fn csrf_post_middleware(req: Request<Body>, next: Next) -> Response {
@@ -453,9 +643,150 @@ async fn handle_diagnose(
     }
 }
 
+#[derive(Deserialize, Default)]
+struct LoginReq {
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    password: String,
+}
+
+async fn handle_auth_me(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+) -> Response {
+    let client_ip = connect_info
+        .map(|Extension(ci)| ci.0.ip().to_string())
+        .unwrap_or_default();
+    let required = is_web_auth_required_for(&state, &client_ip);
+    let session_ttl_sec = state.config.web_session_ttl.as_secs();
+
+    if !required {
+        return json_with_no_store(
+            StatusCode::OK,
+            serde_json::json!({
+                "authRequired": false,
+                "authenticated": true,
+                "username": "",
+                "sessionTtlSec": session_ttl_sec,
+                "expiresAt": serde_json::Value::Null,
+            }),
+        );
+    }
+
+    match resolve_authenticated_user(&state, &headers) {
+        Some((user, exp)) => json_with_no_store(
+            StatusCode::OK,
+            serde_json::json!({
+                "authRequired": true,
+                "authenticated": true,
+                "username": user,
+                "sessionTtlSec": session_ttl_sec,
+                "expiresAt": exp,
+            }),
+        ),
+        None => json_with_no_store(
+            StatusCode::OK,
+            serde_json::json!({
+                "authRequired": true,
+                "authenticated": false,
+                "username": "",
+                "sessionTtlSec": session_ttl_sec,
+                "expiresAt": serde_json::Value::Null,
+            }),
+        ),
+    }
+}
+
+async fn handle_login(
+    State(state): State<Arc<AppState>>,
+    Extension(limiter): Extension<Arc<LoginRateLimiter>>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    uri: Uri,
+    Json(req): Json<LoginReq>,
+) -> Response {
+    let client_ip = connect_info
+        .map(|Extension(ci)| ci.0.ip().to_string())
+        .unwrap_or_default();
+    let ttl_secs = state.config.web_session_ttl.as_secs().max(1);
+
+    if !is_web_auth_required_for(&state, &client_ip) {
+        return json_with_no_store(
+            StatusCode::OK,
+            serde_json::json!({
+                "ok": true,
+                "authRequired": false,
+                "username": "",
+                "sessionTtlSec": ttl_secs,
+            }),
+        );
+    }
+
+    if limiter.is_limited(&client_ip) {
+        return json_with_no_store(
+            StatusCode::TOO_MANY_REQUESTS,
+            serde_json::json!({"error": "too many failed login attempts, try again later"}),
+        );
+    }
+
+    let user = req.username.trim();
+    if !verify_credentials(&state, user, &req.password) {
+        limiter.record_failure(&client_ip);
+        return json_with_no_store(
+            StatusCode::UNAUTHORIZED,
+            serde_json::json!({"error": "invalid username or password"}),
+        );
+    }
+
+    limiter.record_success(&client_ip);
+    let (token, exp) = issue_session_token(&state, user, now_unix_secs());
+    let secure_attr = if is_request_https(&headers, &uri) {
+        "; Secure"
+    } else {
+        ""
+    };
+    let cookie = format!(
+        "{WEB_SESSION_COOKIE}={token}; Max-Age={ttl_secs}; Path=/; HttpOnly; SameSite=Lax{secure_attr}"
+    );
+    let mut resp = json_with_no_store(
+        StatusCode::OK,
+        serde_json::json!({
+            "ok": true,
+            "username": user,
+            "sessionTtlSec": ttl_secs,
+            "expiresAt": exp,
+        }),
+    );
+    if let Ok(hv) = header::HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, hv);
+    }
+    resp
+}
+
+async fn handle_logout(headers: HeaderMap, uri: Uri) -> Response {
+    let secure_attr = if is_request_https(&headers, &uri) {
+        "; Secure"
+    } else {
+        ""
+    };
+    let cookie =
+        format!("{WEB_SESSION_COOKIE}=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax{secure_attr}");
+    let mut resp = json_with_no_store(StatusCode::OK, serde_json::json!({"ok": true}));
+    if let Ok(hv) = header::HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, hv);
+    }
+    resp
+}
+
 pub fn build_web_router(state: Arc<AppState>) -> Router {
+    let limiter = Arc::new(LoginRateLimiter::default());
     Router::new()
         .route("/", get(handle_index))
+        .route("/api/auth/me", get(handle_auth_me))
+        .route("/api/login", post(handle_login))
+        .route("/api/logout", post(handle_logout))
         .route("/api/status", get(handle_status))
         .route("/api/events", get(handle_events))
         .route("/api/rule", post(handle_set_rule))
@@ -474,6 +805,7 @@ pub fn build_web_router(state: Arc<AppState>) -> Router {
             Arc::clone(&state),
             web_auth_middleware,
         ))
+        .layer(Extension(limiter))
         .with_state(state)
 }
 
@@ -484,7 +816,7 @@ pub async fn serve_web_dashboard(
 ) {
     if !is_loopback_listen(&addr) && state.config.web_auth.is_empty() && !state.auth.required {
         tracing::error!(
-            "WARNING: webAddr {addr} is non-loopback without webAuth; configure webAuth = user:pass to protect dashboard"
+            "WARNING: webAddr {addr} is non-loopback without webAuth; configure web.auth = user:pass to protect dashboard"
         );
     }
 
@@ -503,5 +835,55 @@ pub async fn serve_web_dashboard(
     });
     if let Err(e) = server.await {
         tracing::error!("web dashboard server error: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    #[test]
+    fn test_web_session_token_issue_verify_expire_and_password_rotation() {
+        let mut cfg = Config {
+            stat_file: String::new(),
+            direct_file: String::new(),
+            blocked_file: String::new(),
+            fault_file: String::new(),
+            web_auth: "admin:s3cr3t".to_string(),
+            web_session_ttl: Duration::from_secs(7 * 86_400),
+            ..Config::default()
+        };
+        let state = AppState::build(cfg.clone()).unwrap();
+        let now = 1_700_000_000i64;
+        let (tok, exp) = issue_session_token(&state, "admin", now);
+        assert_eq!(exp, now + 7 * 86_400);
+
+        // Valid within 7 days (e.g. +6 days)
+        let verified = verify_session_token(&state, &tok, now + 6 * 86_400);
+        assert_eq!(verified, Some(("admin".to_string(), exp)));
+
+        // Expired at exactly exp
+        assert_eq!(verify_session_token(&state, &tok, exp), None);
+
+        // Tampered token rejected
+        let mut tampered = tok.clone();
+        tampered.push('x');
+        assert_eq!(verify_session_token(&state, &tampered, now + 10), None);
+
+        // Password change invalidates existing token immediately
+        cfg.web_auth = "admin:new_secret".to_string();
+        let rotated_state = AppState::build(cfg).unwrap();
+        assert_eq!(verify_session_token(&rotated_state, &tok, now + 10), None);
+    }
+
+    #[test]
+    fn test_extract_session_cookie() {
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            header::COOKIE,
+            header::HeaderValue::from_static("foo=bar; xrouter_session=abc.def; baz=1"),
+        );
+        assert_eq!(extract_session_cookie(&hdrs).as_deref(), Some("abc.def"));
     }
 }

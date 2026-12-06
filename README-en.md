@@ -2,7 +2,7 @@
 
 xRouter is an intelligent HTTP / SOCKS5 / Mixed / TPROXY routing proxy server built in Rust. It automatically detects unreachable or disrupted direct connections and dynamically routes only affected traffic through upstream proxies, paired with custom rulesets and an embedded Web diagnostics dashboard.
 
-Current version: V1.0 (`1.0.1`)
+Current version: V1.1 (`1.1.0`)
 
 ## Features
 
@@ -44,33 +44,40 @@ cargo build --release
 cargo test
 ```
 
-### Configuration
+### Configuration (Modular JSON Recommended)
 
-Config file path: `~/.xrouter/rc` on Unix, `rc.txt` alongside the executable on Windows.
+On Unix, xRouter looks for `~/.xrouter/config.json` first and falls back to `~/.xrouter/rc` (on Windows, `config.json` alongside the binary then `rc.txt`). Standard JSON as well as JSONC (`//` and `/* ... */` comments + trailing commas) are supported alongside full backward compatibility with legacy `rc`.
 
-```ini
-# Mixed listener (HTTP + SOCKS5 + PAC on a single port)
-# listen = mixed://127.0.0.1:7777
+```jsonc
+{
+  "inbounds": [
+    { "type": "mixed", "listen": "127.0.0.1:7777" }
+    // { "type": "tproxy", "listen": "0.0.0.0:7893" }
+  ],
+  "outbounds": {
+    "default": ["socks5://127.0.0.1:1080"],
+    "named": {
+      // "proxy1": "http://user:pass@192.168.1.100:8080"
+    }
+  },
+  "routing": {
+    "alwaysProxy": false,
+    "raceDelay": "500ms",
+    "dialTimeout": "5s",
+    "readTimeout": "5s",
+    "ruleSets": [
+      // { "name": "geosite-cn", "action": "direct", "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs" }
+    ]
+  },
+  "tproxy": { "mark": 255, "sniff": true, "sniffTimeout": "150ms" },
+  "web": { "listen": "127.0.0.1:7778", "auth": "admin:yourpassword", "sessionTtl": "7d" }
+}
+```
 
-# Linux TPROXY transparent listener (TCP + UDP)
-# listen = tproxy://0.0.0.0:7893
-# tproxyMark = 255
-# tproxySniff = true
-# tproxySniffTimeout = 150ms
+See [doc/sample-config/config.json](doc/sample-config/config.json) for a complete 8-module template. To migrate an existing `rc` file:
 
-# HTTP proxy listener
-listen = http://127.0.0.1:7777
-
-# SOCKS5 listener mode
-# listen = socks5://127.0.0.1:1080
-
-# Parent proxy (SOCKS5 or HTTP CONNECT, optional user:pass@)
-proxy = socks5://127.0.0.1:1080
-# proxy = socks5://user:pass@127.0.0.1:1080
-# proxy1 = http://user:pass@192.168.1.100:8080
-
-# Multiple parent proxies: tried in order with automatic failover
-# proxy = socks5://192.168.1.100:1080
+```bash
+xrouter migrate -c ~/.xrouter/rc -out ~/.xrouter/config.json
 ```
 
 ### Run
@@ -84,12 +91,13 @@ PAC URL: `http://<listen address>/pac`
 ### CLI options & diagnostics
 
 ```bash
-xrouter -h                         # show all options
-xrouter -debug                     # enable debug logging
-xrouter -rc /path/to/rc            # specify config file path
-xrouter -version                   # print version
-xrouter check [-rc ...] [-json]    # offline config, ruleset, and named proxy validation
-xrouter doctor [-rc ...] [-json]   # check permissions, FD limit, TPROXY, SO_MARK, DNS, and upstreams
+xrouter -h                                  # show all options
+xrouter -debug                              # enable debug logging
+xrouter -c /path/to/config.json             # specify config file path (-rc / --config also accepted)
+xrouter -version                            # print version
+xrouter check [-c ...] [-json]              # offline config, ruleset, and named proxy validation
+xrouter doctor [-c ...] [-json]             # check permissions, FD limit, TPROXY, SO_MARK, DNS, and upstreams
+xrouter migrate [-c ...] [-out ...] [-force] # convert legacy rc into modular config.json
 ```
 
 ## Configuration options
@@ -116,8 +124,9 @@ xrouter doctor [-rc ...] [-json]   # check permissions, FD limit, TPROXY, SO_MAR
 | `logFile` | Log file path | `logFile = /var/log/xrouter.log` |
 | `detectSSLErr` | Detect direct TLS handshake anomalies & certificate alerts (default on) | `detectSSLErr = true` |
 | `estimateTarget` | Timeout estimation target | `estimateTarget = connect.rom.miui.com/generate_204` |
-| `webAddr` | Embedded Web dashboard address | `webAddr = 0.0.0.0:7778` |
-| `webAuth` | Web dashboard Basic auth | `webAuth = admin:secret` |
+| `web.listen` / `webAddr` | Embedded Web dashboard address | `"127.0.0.1:7778"` |
+| `web.auth` / `webAuth` | Web dashboard login credentials (supports 7-day WebUI cookie login and HTTP Basic Auth) | `"admin:secret"` |
+| `web.sessionTtl` / `webSessionTtl` | WebUI session cookie lifetime (`d`/`h`/`m`/`s`, default `7d`) | `"7d"` |
 
 ### Remote Deployment (Single Binary)
 
@@ -125,9 +134,9 @@ The Web UI is embedded directly into the single `xrouter` binary with zero exter
 
 1. **Direct launch** (Linux server, router, macOS, Windows):
    ```bash
-   ./xrouter -rc ~/.xrouter/rc -web 0.0.0.0:7778 -webAuth admin:yourpassword
+   ./xrouter -c ~/.xrouter/config.json -web 0.0.0.0:7778 -webAuth admin:yourpassword
    ```
-   Open `http://<remote-host-ip>:7778` in any browser to inspect live routing decisions and override domain policies.
+   Open `http://<remote-host-ip>:7778` in any browser (sign in once for 7 days by default) to inspect live routing decisions and override domain policies.
 
 2. **One-command Linux systemd install** (using [install-service.sh](script/install-service.sh) and [xrouter.service](doc/systemd/xrouter.service)):
    ```bash

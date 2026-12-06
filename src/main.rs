@@ -8,6 +8,7 @@ use tracing_subscriber::filter::LevelFilter;
 use xrouter::cli::args::{parse_cli_args, print_usage, CliCommand, RunArgs};
 use xrouter::cli::check::run_check_cli;
 use xrouter::cli::doctor::run_doctor_cli;
+use xrouter::cli::migrate::run_migrate_cli;
 use xrouter::config::get_default_rc_file;
 use xrouter::config::parser::parse_config_file;
 use xrouter::config::reload::watch_rule_files;
@@ -331,6 +332,10 @@ fn main() -> ExitCode {
                 .build()
                 .expect("failed to create tokio runtime");
             let code = rt.block_on(run_doctor_cli(&d));
+            ExitCode::from(code as u8)
+        }
+        CliCommand::Migrate(m) => {
+            let code = run_migrate_cli(&m);
             ExitCode::from(code as u8)
         }
         CliCommand::Run(args) => {

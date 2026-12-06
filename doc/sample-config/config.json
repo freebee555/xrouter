@@ -1,0 +1,81 @@
+{
+  // 1. 入站监听 (支持 mixed / http / socks5 / tproxy)
+  "inbounds": [
+    { "type": "mixed", "listen": "127.0.0.1:7777" }
+    // { "type": "tproxy", "listen": "0.0.0.0:7893" }
+  ],
+
+  // 2. 上游出站代理
+  "outbounds": {
+    // 默认代理池（智能分流与 alwaysProxy 使用，按顺序故障转移）
+    "default": [
+      "socks5://127.0.0.1:1080"
+    ],
+    // 命名分流代理（供 ruleSets 按名称单独指定）
+    "named": {
+      // "proxy1": "socks5://127.0.0.1:1081",
+      // "proxy2": "http://user:password@127.0.0.1:8080"
+    }
+  },
+
+  // 3. 路由策略与规则集
+  "routing": {
+    "alwaysProxy": false,
+    "raceDelay": "500ms",
+    "dialTimeout": "5s",
+    "readTimeout": "5s",
+    "detectSslErr": true,
+    "estimateTimeout": true,
+    "estimateTarget": "connect.rom.miui.com/generate_204",
+    "udpAllowedPorts": ["all"],
+    "ruleUpdateInterval": "24h",
+    "ruleCacheDir": "~/.xrouter/rules",
+    "ruleSets": [
+      // {
+      //   "name": "ads",
+      //   "action": "block",
+      //   "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs"
+      // },
+      // {
+      //   "name": "geosite-cn",
+      //   "action": "direct",
+      //   "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs"
+      // }
+    ]
+  },
+
+  // 4. Linux TPROXY 透明代理专项配置
+  "tproxy": {
+    "mark": 255,
+    "sniff": true,
+    "sniffTimeout": "150ms"
+  },
+
+  // 5. 代理客户端认证
+  "auth": {
+    "allowedClients": ["127.0.0.1", "192.168.1.0/24", "::1"],
+    "timeout": "2h"
+  },
+
+  // 6. 内置 Web 状态与管理面板
+  "web": {
+    "listen": "127.0.0.1:7778",
+    "auth": "admin:yourpassword",
+    // 一次登录免重新登录有效期（默认 7d）
+    "sessionTtl": "7d"
+  },
+
+  // 7. 持久化文件路径（省略或留空时默认位于配置文件同目录）
+  "storage": {
+    "statFile": "",
+    "directFile": "",
+    "blockedFile": "",
+    "faultFile": ""
+  },
+
+  // 8. 运行时参数
+  "runtime": {
+    "core": 2,
+    "logFile": ""
+  }
+}

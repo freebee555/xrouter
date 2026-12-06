@@ -27,7 +27,7 @@ pub fn redact_proxy_url(raw: &str) -> String {
     format!("***@{}", &raw[at + 1..])
 }
 
-pub fn is_user_passwd_valid(val: &str) -> bool {
+pub(crate) fn is_user_passwd_valid(val: &str) -> bool {
     let Some((u, p)) = val.split_once(':') else {
         return false;
     };
@@ -95,7 +95,7 @@ pub fn parse_http_parent(val: &str) -> Result<ParentProxyConfig> {
     })
 }
 
-pub fn parse_parent_proxy_url(val: &str) -> Result<ParentProxyConfig> {
+pub(crate) fn parse_parent_proxy_url(val: &str) -> Result<ParentProxyConfig> {
     let Some((proto, rest)) = val.split_once("://") else {
         return Err(CowError::Config(format!(
             "proxy has no protocol specified: {}",
@@ -195,7 +195,7 @@ pub fn parse_listen_entry(val: &str) -> Result<(ListenConfig, bool)> {
     Ok((lc, legacy_upgrade))
 }
 
-pub fn infer_ruleset_format(src: &str, explicit: &str) -> Result<String> {
+pub(crate) fn infer_ruleset_format(src: &str, explicit: &str) -> Result<String> {
     if !explicit.is_empty() {
         let f = explicit.trim().to_ascii_lowercase();
         if f != "json" && f != "srs" {
@@ -233,7 +233,7 @@ fn strip_url_query_fragment(src: &str) -> &str {
     }
 }
 
-pub fn derive_ruleset_name(src: &str, existing: &[RuleSetConfig]) -> String {
+pub(crate) fn derive_ruleset_name(src: &str, existing: &[RuleSetConfig]) -> String {
     let lower_src = src.to_ascii_lowercase();
     let mut base = if lower_src.starts_with("http://") || lower_src.starts_with("https://") {
         let rest = &src[src.find("://").unwrap() + 3..];
@@ -296,7 +296,7 @@ fn parse_i32(val: &str, key: &str) -> Result<i32> {
         .map_err(|_| CowError::Config(format!("{key} should be an integer")))
 }
 
-fn parse_int_auto_radix(val: &str) -> Result<i32> {
+pub(crate) fn parse_int_auto_radix(val: &str) -> Result<i32> {
     let s = val.trim();
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         i32::from_str_radix(hex, 16)
@@ -331,7 +331,18 @@ pub fn parse_config_file(rc_path: &str, cli_override: Option<&RunArgs>) -> Resul
     let mut need_upgrade = false;
     let mut warnings = Vec::new();
 
-    for (idx, raw_line) in content.lines().enumerate() {
+    let lower_path = expanded_rc.to_ascii_lowercase();
+    let trimmed = content.trim_start();
+    let is_json = lower_path.ends_with(".json")
+        || lower_path.ends_with(".jsonc")
+        || trimmed.starts_with('{')
+        || trimmed.starts_with("//")
+        || trimmed.starts_with("/*");
+
+    if is_json {
+        crate::config::json::parse_json_config_str(content, &mut cfg, cmd_has_listen)?;
+    } else {
+        for (idx, raw_line) in content.lines().enumerate() {
         let line_no = idx + 1;
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -465,6 +476,7 @@ pub fn parse_config_file(rc_path: &str, cli_override: Option<&RunArgs>) -> Resul
                 }
             }
             "statFile" => cfg.stat_file = expand_tilde(val),
+            "faultFile" => cfg.fault_file = expand_tilde(val),
             "blockedFile" => {
                 let p = expand_tilde(val);
                 is_file_exists(&p)
@@ -559,6 +571,13 @@ pub fn parse_config_file(rc_path: &str, cli_override: Option<&RunArgs>) -> Resul
                 }
                 cfg.web_auth = val.to_string();
             }
+            "webSessionTtl" => {
+                let d = parse_go_duration(val)?;
+                if d.is_zero() {
+                    return Err(CowError::Config("webSessionTtl must be > 0".into()));
+                }
+                cfg.web_session_ttl = d;
+            }
             "tproxyMark" => {
                 let n = parse_int_auto_radix(val)?;
                 if n < 0 {
@@ -580,6 +599,7 @@ pub fn parse_config_file(rc_path: &str, cli_override: Option<&RunArgs>) -> Resul
             }
             other => return Err(CowError::Config(format!("no such option {other:?}"))),
         }
+    }
     }
 
     if let Some(cli) = cli_override {

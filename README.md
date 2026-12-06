@@ -2,7 +2,7 @@
 
 xRouter 是一个基于 Rust 构建的智能 HTTP / SOCKS5 / Mixed / TPROXY 路由代理服务器，能够自动识别直连受阻或不可达的站点，并仅对需要转发的流量动态调度上游代理，同时支持自定义规则集分流与内置 Web 状态诊断面板。
 
-当前版本：V1.0 (`1.0.1`)
+当前版本：V1.1 (`1.1.0`)
 
 ## 核心功能
 
@@ -44,33 +44,40 @@ cargo build --release
 cargo test
 ```
 
-### 配置文件
+### 配置文件（推荐模块化 JSON）
 
-Unix 系统默认配置文件路径为 `~/.xrouter/rc`，Windows 为程序同目录下的 `rc.txt`。
+Unix 系统默认按顺序查找 `~/.xrouter/config.json`，若不存在则回退 `~/.xrouter/rc`；Windows 同理优先查找程序同目录下的 `config.json` 再回退 `rc.txt`。程序同时支持标准 JSON 及带 `//`、`/* */` 注释与尾逗号的 JSONC，也完全向后兼容旧版 `rc` 格式。
 
-```ini
-# 本地混合代理（单端口同时支持 HTTP / SOCKS5 / PAC）
-# listen = mixed://127.0.0.1:7777
+```jsonc
+{
+  "inbounds": [
+    { "type": "mixed", "listen": "127.0.0.1:7777" }
+    // { "type": "tproxy", "listen": "0.0.0.0:7893" }
+  ],
+  "outbounds": {
+    "default": ["socks5://127.0.0.1:1080"],
+    "named": {
+      // "proxy1": "http://user:pass@192.168.1.100:8080"
+    }
+  },
+  "routing": {
+    "alwaysProxy": false,
+    "raceDelay": "500ms",
+    "dialTimeout": "5s",
+    "readTimeout": "5s",
+    "ruleSets": [
+      // { "name": "geosite-cn", "action": "direct", "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs" }
+    ]
+  },
+  "tproxy": { "mark": 255, "sniff": true, "sniffTimeout": "150ms" },
+  "web": { "listen": "127.0.0.1:7778", "auth": "admin:yourpassword", "sessionTtl": "7d" }
+}
+```
 
-# Linux TPROXY 透明代理（TCP + UDP，可与 mixed 共存）
-# listen = tproxy://0.0.0.0:7893
-# tproxyMark = 255
-# tproxySniff = true
-# tproxySniffTimeout = 150ms
+完整 8 模块配置模板见 [doc/sample-config/config.json](doc/sample-config/config.json)。已有旧版 `rc` 可一键无损转换为 JSON：
 
-# 本地 HTTP 代理（浏览器代理设置为 http://127.0.0.1:7777）
-listen = http://127.0.0.1:7777
-
-# 本地 SOCKS5 代理
-# listen = socks5://127.0.0.1:1080
-
-# SOCKS5 / HTTP CONNECT 上游代理（支持可选 user:pass@ 前缀）
-proxy = socks5://127.0.0.1:1080
-# proxy = socks5://user:pass@127.0.0.1:1080
-# proxy1 = http://user:pass@192.168.1.100:8080
-
-# 可配置多个上游代理，按顺序使用并在失败时自动故障转移
-# proxy = socks5://192.168.1.100:1080
+```bash
+xrouter migrate -c ~/.xrouter/rc -out ~/.xrouter/config.json
 ```
 
 ### 启动
@@ -84,12 +91,13 @@ PAC 地址为 `http://<监听地址>/pac`，可直接填入系统或浏览器 PA
 ### 命令行选项与诊断工具
 
 ```bash
-xrouter -h                         # 查看所有命令行选项
-xrouter -debug                     # 开启调试日志
-xrouter -rc /path/to/rc            # 指定配置文件路径
-xrouter -version                   # 查看当前版本
-xrouter check [-rc ...] [-json]    # 离线校验 rc 配置、分流规则、本地 ruleSet 与命名代理完整性
-xrouter doctor [-rc ...] [-json]   # 检查权限/FD 上限、监听与 TPROXY 能力、SO_MARK、策略路由、DNS 与上游连通性
+xrouter -h                                 # 查看所有命令行选项
+xrouter -debug                             # 开启调试日志
+xrouter -c /path/to/config.json            # 指定配置文件路径（兼容 -rc / --config）
+xrouter -version                           # 查看当前版本
+xrouter check [-c ...] [-json]             # 离线校验配置、分流规则、本地 ruleSet 与命名代理完整性
+xrouter doctor [-c ...] [-json]            # 检查权限/FD 上限、监听与 TPROXY 能力、SO_MARK、策略路由、DNS 与上游连通性
+xrouter migrate [-c ...] [-out ...] [-force] # 将旧版 rc 配置转换为模块化 JSON
 ```
 
 ## 配置项说明
@@ -116,8 +124,9 @@ xrouter doctor [-rc ...] [-json]   # 检查权限/FD 上限、监听与 TPROXY �
 | `logFile` | 日志文件路径 | `logFile = /var/log/xrouter.log` |
 | `detectSSLErr` | 检测直连异常 TLS 响应与证书告警（默认开启） | `detectSSLErr = true` |
 | `estimateTarget` | 超时动态估算探测目标 | `estimateTarget = connect.rom.miui.com/generate_204` |
-| `webAddr` | 内置 Web 管理面板监听地址 | `webAddr = 0.0.0.0:7778` |
-| `webAuth` | Web 管理面板 Basic 认证 | `webAuth = admin:secret` |
+| `web.listen` / `webAddr` | 内置 Web 管理面板监听地址 | `"127.0.0.1:7778"` |
+| `web.auth` / `webAuth` | Web 管理面板登录账号密码（同时支持面板会话登录与 Basic Auth） | `"admin:secret"` |
+| `web.sessionTtl` / `webSessionTtl` | Web 面板登录会话有效期（支持 `d`/`h`/`m`/`s`，默认 `7d`） | `"7d"` |
 
 ### 远程部署（单二进制，无需容器）
 
@@ -125,15 +134,15 @@ Web 管理面板直接内嵌于单个 `xrouter` 可执行文件中，无需额�
 
 1. **单文件直接启动**（适用于 Linux 服务器、NAS、软路由、macOS、Windows）：
    ```bash
-   ./xrouter -rc ~/.xrouter/rc -web 0.0.0.0:7778 -webAuth admin:yourpassword
+   ./xrouter -c ~/.xrouter/config.json -web 0.0.0.0:7778 -webAuth admin:yourpassword
    ```
-   浏览器打开 `http://<主机IP>:7778` 即可实时查看路由决策并一键调整站点规则。
+   浏览器打开 `http://<主机IP>:7778` 登录后默认 7 天免重新登录，可实时查看路由决策并一键调整站点规则。
 
 2. **Linux systemd 一键安装部署**（使用 [install-service.sh](script/install-service.sh) 与 [xrouter.service](doc/systemd/xrouter.service)）：
    ```bash
    sudo ./script/install-service.sh --binary ./target/release/xrouter --proxy socks5://127.0.0.1:1080
    ```
-   脚本会自动安装到 `/usr/local/bin/xrouter`，初始化 `/etc/xrouter/rc`（自动生成随机 `webAuth` 密码）并注册开机自启 systemd 服务（含 `CAP_NET_ADMIN` 能力以支持 TPROXY）；修改规则后可执行 `sudo systemctl reload xrouter`（通过 `SIGHUP` 热重载，不中断现有连接）。
+   脚本会自动安装到 `/usr/local/bin/xrouter`，全新安装时初始化 `/etc/xrouter/config.json`（自动生成随机 `web.auth` 密码，默认 7 天登录有效期；若已有 `/etc/xrouter/rc` 则保留兼容）并注册开机自启 systemd 服务（含 `CAP_NET_ADMIN` 能力以支持 TPROXY）；修改规则后可执行 `sudo systemctl reload xrouter`（通过 `SIGHUP` 热重载，不中断现有连接）。
 
 ### Linux TPROXY 透明代理配合规则（nftables 示例）
 

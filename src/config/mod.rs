@@ -1,3 +1,4 @@
+pub mod json;
 pub mod parser;
 pub mod reload;
 
@@ -16,6 +17,8 @@ pub const DEFAULT_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_RACE_DELAY: Duration = Duration::from_millis(500);
 pub const DEFAULT_TPROXY_SNIFF_TIMEOUT: Duration = Duration::from_millis(150);
+pub const DEFAULT_WEB_SESSION_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
+pub const JSON_CONFIG_FNAME: &str = "config.json";
 
 pub const DEFAULT_TUNNEL_ALLOWED_PORTS: &[&str] = &[
     "22", "80", "443", "873", "143", "220", "585", "993", "109", "110", "473", "995", "5222",
@@ -47,18 +50,26 @@ pub const NEW_LINE: &str = "\r\n";
 pub fn get_default_rc_file() -> String {
     #[cfg(not(windows))]
     {
-        Path::new(&get_user_home_dir())
-            .join(".xrouter")
-            .join(RC_FNAME)
-            .to_string_lossy()
-            .into_owned()
+        let dir = Path::new(&get_user_home_dir()).join(".xrouter");
+        let json_path = dir.join(JSON_CONFIG_FNAME);
+        if json_path.exists() {
+            return json_path.to_string_lossy().into_owned();
+        }
+        dir.join(RC_FNAME).to_string_lossy().into_owned()
     }
     #[cfg(windows)]
     {
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
+                let json_path = dir.join(JSON_CONFIG_FNAME);
+                if json_path.exists() {
+                    return json_path.to_string_lossy().into_owned();
+                }
                 return dir.join(RC_FNAME).to_string_lossy().into_owned();
             }
+        }
+        if Path::new(JSON_CONFIG_FNAME).exists() {
+            return JSON_CONFIG_FNAME.to_string();
         }
         std::path::PathBuf::from(RC_FNAME).to_string_lossy().into_owned()
     }
@@ -275,6 +286,7 @@ pub struct Config {
 
     pub web_addr: String,
     pub web_auth: String,
+    pub web_session_ttl: Duration,
 
     pub tproxy_mark: i32,
     pub tproxy_sniff: bool,
@@ -341,6 +353,7 @@ impl Config {
             estimate_target: DEFAULT_ESTIMATE_TARGET.to_string(),
             web_addr: String::new(),
             web_auth: String::new(),
+            web_session_ttl: DEFAULT_WEB_SESSION_TTL,
             tproxy_mark: 0,
             tproxy_sniff: true,
             tproxy_sniff_timeout: DEFAULT_TPROXY_SNIFF_TIMEOUT,
@@ -461,6 +474,7 @@ pub fn parse_go_duration(s: &str) -> Result<Duration> {
             "s" => 1_000_000_000.0,
             "m" => 60.0 * 1_000_000_000.0,
             "h" => 3600.0 * 1_000_000_000.0,
+            "d" => 86_400.0 * 1_000_000_000.0,
             _ => {
                 return Err(CowError::Config(format!(
                     "unknown duration unit {unit:?} in {s:?}"

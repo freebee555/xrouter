@@ -1,0 +1,1001 @@
+use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::parser::{
+    derive_ruleset_name, infer_ruleset_format, is_user_passwd_valid, parse_int_auto_radix,
+    parse_parent_proxy_url,
+};
+use crate::config::{
+    format_go_duration, parse_go_duration, parse_port_allow_entry, parse_proxy_name,
+    parse_rule_action, Config, ListenConfig, ParentKind, ParentProxyConfig, PortRange,
+    RuleSetConfig, DEFAULT_TUNNEL_ALLOWED_PORTS,
+};
+use crate::error::{CowError, Result};
+use crate::url::{check_server_addr, expand_tilde, is_file_exists, split_host_port};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PortSpec {
+    Num(u16),
+    Str(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum IntOrHex {
+    Int(i32),
+    Str(String),
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct JsonInbound {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub listen: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pac_addr: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct JsonOutbounds {
+    #[serde(default)]
+    pub default: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub named: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct JsonRuleSet {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub format: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct JsonRouting {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub always_proxy: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub race_delay: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dial_timeout: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_timeout: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detect_ssl_err: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_error_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimate_timeout: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimate_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel_allowed_ports: Option<Vec<PortSpec>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp_allowed_ports: Option<Vec<PortSpec>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_update_interval: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_cache_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rule_sets: Vec<JsonRuleSet>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct JsonTproxy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<IntOrHex>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sniff: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sniff_timeout: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct JsonAuth {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_clients: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_passwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_passwd_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct JsonWeb {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_ttl: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct JsonStorage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stat_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fault_file: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct JsonRuntime {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_file: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct JsonConfig {
+    #[serde(default)]
+    pub inbounds: Vec<JsonInbound>,
+    #[serde(default)]
+    pub outbounds: JsonOutbounds,
+    #[serde(default)]
+    pub routing: JsonRouting,
+    #[serde(default)]
+    pub tproxy: JsonTproxy,
+    #[serde(default)]
+    pub auth: JsonAuth,
+    #[serde(default)]
+    pub web: JsonWeb,
+    #[serde(default)]
+    pub storage: JsonStorage,
+    #[serde(default)]
+    pub runtime: JsonRuntime,
+}
+
+/// Strips JSONC `//` line comments, `/* ... */` block comments, and trailing commas
+/// outside string literals while preserving URLs and escape sequences verbatim.
+pub fn strip_jsonc(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut no_comments = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut in_str = false;
+    let mut escaped = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            no_comments.push(b);
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if b == b'"' {
+            in_str = true;
+            no_comments.push(b);
+            i += 1;
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    no_comments.push(b'\n');
+                }
+                i += 1;
+            }
+            if i + 1 < bytes.len() {
+                i += 2;
+            } else {
+                i = bytes.len();
+            }
+        } else {
+            no_comments.push(b);
+            i += 1;
+        }
+    }
+
+    let mut out = Vec::with_capacity(no_comments.len());
+    let mut j = 0;
+    in_str = false;
+    escaped = false;
+
+    while j < no_comments.len() {
+        let b = no_comments[j];
+        if in_str {
+            out.push(b);
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            j += 1;
+            continue;
+        }
+
+        if b == b'"' {
+            in_str = true;
+            out.push(b);
+            j += 1;
+        } else if b == b',' {
+            let mut k = j + 1;
+            while k < no_comments.len() && no_comments[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k < no_comments.len() && (no_comments[k] == b'}' || no_comments[k] == b']') {
+                j += 1;
+                continue;
+            }
+            out.push(b);
+            j += 1;
+        } else {
+            out.push(b);
+            j += 1;
+        }
+    }
+
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub fn parse_json_config_str(content: &str, cfg: &mut Config, cmd_has_listen: bool) -> Result<()> {
+    let clean = strip_jsonc(content);
+    let jc: JsonConfig = serde_json::from_str(&clean)
+        .map_err(|e| CowError::Config(format!("invalid JSON config: {e}")))?;
+
+    if !cmd_has_listen {
+        for inb in &jc.inbounds {
+            let proto = inb.kind.trim().to_ascii_lowercase();
+            let addr = inb.listen.trim();
+            if addr.is_empty() {
+                return Err(CowError::Config(format!(
+                    "empty listen address for inbound type {proto:?}"
+                )));
+            }
+            check_server_addr(addr)
+                .map_err(|e| CowError::Config(format!("inbound {proto} listen: {e}")))?;
+
+            let pac_addr = inb.pac_addr.trim();
+            if !pac_addr.is_empty() {
+                let Some((host, _)) = split_host_port(pac_addr) else {
+                    return Err(CowError::Config(format!(
+                        "inbound pacAddr invalid: {pac_addr}"
+                    )));
+                };
+                if host == "0.0.0.0" {
+                    return Err(CowError::Config(
+                        "can't use 0.0.0.0 as pacAddr".into(),
+                    ));
+                }
+            }
+
+            let lc = match proto.as_str() {
+                "http" => ListenConfig::Http {
+                    addr: addr.to_string(),
+                    addr_in_pac: pac_addr.to_string(),
+                },
+                "socks5" => {
+                    if !pac_addr.is_empty() {
+                        return Err(CowError::Config(
+                            "can't specify pacAddr for socks5 inbound".into(),
+                        ));
+                    }
+                    ListenConfig::Socks5 {
+                        addr: addr.to_string(),
+                    }
+                }
+                "mixed" => ListenConfig::Mixed {
+                    addr: addr.to_string(),
+                    addr_in_pac: pac_addr.to_string(),
+                },
+                "tproxy" => {
+                    if !pac_addr.is_empty() {
+                        return Err(CowError::Config(
+                            "can't specify pacAddr for tproxy inbound".into(),
+                        ));
+                    }
+                    ListenConfig::Tproxy {
+                        addr: addr.to_string(),
+                    }
+                }
+                _ => {
+                    return Err(CowError::Config(format!(
+                        "unsupported inbound type {:?}",
+                        inb.kind
+                    )));
+                }
+            };
+            cfg.listens.push(lc);
+        }
+    }
+
+    for p in &jc.outbounds.default {
+        let trimmed = p.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        cfg.parents.push(parse_parent_proxy_url(trimmed)?);
+    }
+
+    for (raw_name, raw_url) in &jc.outbounds.named {
+        let Some((norm_name, idx)) = parse_proxy_name(raw_name) else {
+            return Err(CowError::Config(format!(
+                "invalid named outbound {raw_name:?}, expected proxy1, proxy2, ..."
+            )));
+        };
+        if idx < 1 {
+            return Err(CowError::Config(format!(
+                "named outbound {raw_name:?} must have index >= 1"
+            )));
+        }
+        if cfg.named_parents.iter().any(|p| p.name == norm_name) {
+            return Err(CowError::Config(format!(
+                "duplicate named outbound {norm_name:?}"
+            )));
+        }
+        let val = raw_url.trim();
+        if val.is_empty() {
+            return Err(CowError::Config(format!(
+                "empty URL for named outbound {raw_name:?}"
+            )));
+        }
+        let mut pp = parse_parent_proxy_url(val)?;
+        pp.name = norm_name;
+        pp.order = idx;
+        cfg.named_parents.push(pp);
+    }
+
+    if let Some(v) = jc.routing.always_proxy {
+        cfg.always_proxy = v;
+    }
+    if let Some(ref s) = jc.routing.race_delay {
+        cfg.race_delay = parse_go_duration(s)?;
+    }
+    if let Some(ref s) = jc.routing.dial_timeout {
+        cfg.dial_timeout = parse_go_duration(s)?;
+    }
+    if let Some(ref s) = jc.routing.read_timeout {
+        cfg.read_timeout = parse_go_duration(s)?;
+    }
+    if let Some(v) = jc.routing.detect_ssl_err {
+        cfg.detect_ssl_err = v;
+    }
+    if let Some(v) = jc.routing.http_error_code {
+        cfg.http_error_code = v;
+    }
+    if let Some(v) = jc.routing.estimate_timeout {
+        cfg.estimate_timeout = v;
+    }
+    if let Some(ref s) = jc.routing.estimate_target {
+        if !s.trim().is_empty() {
+            cfg.estimate_target = s.trim().to_string();
+        }
+    }
+    if let Some(ref ports) = jc.routing.tunnel_allowed_ports {
+        for spec in ports {
+            let p_str = match spec {
+                PortSpec::Num(n) => {
+                    if *n == 0 {
+                        return Err(CowError::Config("tunnelAllowedPorts cannot include 0".into()));
+                    }
+                    n.to_string()
+                }
+                PortSpec::Str(s) => {
+                    let t = s.trim();
+                    let p: u16 = t.parse().map_err(|_| {
+                        CowError::Config(format!("tunnelAllowedPorts invalid port {t:?}"))
+                    })?;
+                    if p == 0 {
+                        return Err(CowError::Config("tunnelAllowedPorts cannot include 0".into()));
+                    }
+                    p.to_string()
+                }
+            };
+            cfg.tunnel_allowed_port.insert(p_str);
+        }
+    }
+    if let Some(ref ports) = jc.routing.udp_allowed_ports {
+        for spec in ports {
+            let token = match spec {
+                PortSpec::Num(n) => n.to_string(),
+                PortSpec::Str(s) => s.trim().to_string(),
+            };
+            if token.is_empty() {
+                continue;
+            }
+            let (min_p, max_p, is_all) = parse_port_allow_entry(&token)?;
+            if is_all {
+                cfg.udp_allowed_port.allow_all = true;
+                cfg.udp_allowed_port.restrict = false;
+                continue;
+            }
+            cfg.udp_allowed_port.restrict = true;
+            if min_p == max_p {
+                cfg.udp_allowed_port.ports.insert(min_p);
+            } else {
+                cfg.udp_allowed_port
+                    .ranges
+                    .push(PortRange { min: min_p, max: max_p });
+            }
+        }
+    }
+    if let Some(ref s) = jc.routing.rule_update_interval {
+        cfg.rule_update_interval = parse_go_duration(s)?;
+    }
+    if let Some(ref s) = jc.routing.rule_cache_dir {
+        if !s.trim().is_empty() {
+            cfg.rule_cache_dir = expand_tilde(s.trim());
+        }
+    }
+    for rs in &jc.routing.rule_sets {
+        let action = parse_rule_action(&rs.action).ok_or_else(|| {
+            CowError::Config(format!(
+                "ruleSet action {:?} invalid, expected direct, block, or proxy/proxyN",
+                rs.action
+            ))
+        })?;
+        let url_trim = rs.url.trim();
+        let path_trim = rs.path.trim();
+        if url_trim.is_empty() == path_trim.is_empty() {
+            return Err(CowError::Config(
+                "ruleSet must specify exactly one of \"url\" or \"path\"".into(),
+            ));
+        }
+        let (source, remote) = if !url_trim.is_empty() {
+            let lower = url_trim.to_ascii_lowercase();
+            if !lower.starts_with("http://") && !lower.starts_with("https://") {
+                return Err(CowError::Config(format!(
+                    "ruleSet url must start with http:// or https://: {url_trim:?}"
+                )));
+            }
+            let rest = &url_trim[url_trim.find("://").unwrap() + 3..];
+            let host = rest.split('/').next().unwrap_or("");
+            if host.is_empty() {
+                return Err(CowError::Config(format!("ruleSet url invalid {url_trim:?}")));
+            }
+            (url_trim.to_string(), true)
+        } else {
+            let expanded = expand_tilde(path_trim);
+            let p = Path::new(&expanded);
+            let resolved = if !p.is_absolute() && !cfg.dir.is_empty() {
+                Path::new(&cfg.dir).join(p).to_string_lossy().into_owned()
+            } else {
+                expanded
+            };
+            (resolved, false)
+        };
+        let format = infer_ruleset_format(&source, &rs.format)?;
+        let explicit_name = rs.name.trim();
+        let name = if explicit_name.is_empty() {
+            derive_ruleset_name(&source, &cfg.rule_sets)
+        } else {
+            if cfg.rule_sets.iter().any(|existing| existing.name == explicit_name) {
+                return Err(CowError::Config(format!(
+                    "duplicate ruleSet name {explicit_name:?}"
+                )));
+            }
+            explicit_name.to_string()
+        };
+        cfg.rule_sets.push(RuleSetConfig {
+            name,
+            action,
+            format,
+            source,
+            remote,
+        });
+    }
+
+    if let Some(ref m) = jc.tproxy.mark {
+        let n = match m {
+            IntOrHex::Int(v) => *v,
+            IntOrHex::Str(s) => parse_int_auto_radix(s)?,
+        };
+        if n < 0 {
+            return Err(CowError::Config(
+                "tproxy.mark must be a non-negative integer".into(),
+            ));
+        }
+        cfg.tproxy_mark = n;
+    }
+    if let Some(v) = jc.tproxy.sniff {
+        cfg.tproxy_sniff = v;
+    }
+    if let Some(ref s) = jc.tproxy.sniff_timeout {
+        let d = parse_go_duration(s)?;
+        if d.is_zero() {
+            return Err(CowError::Config("tproxy.sniffTimeout must be > 0".into()));
+        }
+        cfg.tproxy_sniff_timeout = d;
+    }
+
+    if !jc.auth.allowed_clients.is_empty() {
+        let joined: Vec<&str> = jc
+            .auth
+            .allowed_clients
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        cfg.allowed_client = joined.join(", ");
+    }
+    if let Some(ref s) = jc.auth.user_passwd {
+        let t = s.trim();
+        if !t.is_empty() {
+            if !is_user_passwd_valid(t) {
+                return Err(CowError::Config(
+                    "auth.userPasswd must be in the form user:password".into(),
+                ));
+            }
+            cfg.user_passwd = t.to_string();
+        }
+    }
+    if let Some(ref s) = jc.auth.user_passwd_file {
+        let t = s.trim();
+        if !t.is_empty() {
+            let p = expand_tilde(t);
+            is_file_exists(&p)
+                .map_err(|e| CowError::Config(format!("auth.userPasswdFile: {e}")))?;
+            cfg.user_passwd_file = p;
+        }
+    }
+    if let Some(ref s) = jc.auth.timeout {
+        cfg.auth_timeout = parse_go_duration(s)?;
+    }
+
+    if let Some(ref s) = jc.web.listen {
+        let t = s.trim();
+        if !t.is_empty() {
+            check_server_addr(t)
+                .map_err(|e| CowError::Config(format!("web.listen invalid: {e}")))?;
+            cfg.web_addr = t.to_string();
+        }
+    }
+    if let Some(ref s) = jc.web.auth {
+        let t = s.trim();
+        if !t.is_empty() {
+            if !is_user_passwd_valid(t) {
+                return Err(CowError::Config(
+                    "web.auth must be in the form user:password".into(),
+                ));
+            }
+            cfg.web_auth = t.to_string();
+        }
+    }
+    if let Some(ref s) = jc.web.session_ttl {
+        let d = parse_go_duration(s)?;
+        if d.is_zero() {
+            return Err(CowError::Config("web.sessionTtl must be > 0".into()));
+        }
+        cfg.web_session_ttl = d;
+    }
+
+    if let Some(ref s) = jc.storage.stat_file {
+        if !s.trim().is_empty() {
+            cfg.stat_file = expand_tilde(s.trim());
+        }
+    }
+    if let Some(ref s) = jc.storage.direct_file {
+        if !s.trim().is_empty() {
+            let p = expand_tilde(s.trim());
+            is_file_exists(&p)
+                .map_err(|e| CowError::Config(format!("storage.directFile: {e}")))?;
+            cfg.direct_file = p;
+        }
+    }
+    if let Some(ref s) = jc.storage.blocked_file {
+        if !s.trim().is_empty() {
+            let p = expand_tilde(s.trim());
+            is_file_exists(&p)
+                .map_err(|e| CowError::Config(format!("storage.blockedFile: {e}")))?;
+            cfg.blocked_file = p;
+        }
+    }
+    if let Some(ref s) = jc.storage.fault_file {
+        if !s.trim().is_empty() {
+            cfg.fault_file = expand_tilde(s.trim());
+        }
+    }
+
+    if let Some(c) = jc.runtime.core {
+        cfg.core = c;
+    }
+    if let Some(ref s) = jc.runtime.log_file {
+        cfg.log_file = expand_tilde(s.trim());
+    }
+
+    Ok(())
+}
+
+fn format_parent_url(p: &ParentProxyConfig) -> String {
+    let proto = match p.kind {
+        ParentKind::Socks5 => "socks5",
+        ParentKind::Http => "http",
+    };
+    if p.user.is_empty() {
+        format!("{proto}://{}", p.server)
+    } else {
+        format!("{proto}://{}:{}@{}", p.user, p.passwd, p.server)
+    }
+}
+
+pub fn config_to_json_string(cfg: &Config) -> Result<String> {
+    let defaults = Config::new(&cfg.rc_file);
+
+    let inbounds = cfg
+        .listens
+        .iter()
+        .map(|l| match l {
+            ListenConfig::Http { addr, addr_in_pac } => JsonInbound {
+                kind: "http".into(),
+                listen: addr.clone(),
+                pac_addr: addr_in_pac.clone(),
+            },
+            ListenConfig::Socks5 { addr } => JsonInbound {
+                kind: "socks5".into(),
+                listen: addr.clone(),
+                pac_addr: String::new(),
+            },
+            ListenConfig::Mixed { addr, addr_in_pac } => JsonInbound {
+                kind: "mixed".into(),
+                listen: addr.clone(),
+                pac_addr: addr_in_pac.clone(),
+            },
+            ListenConfig::Tproxy { addr } => JsonInbound {
+                kind: "tproxy".into(),
+                listen: addr.clone(),
+                pac_addr: String::new(),
+            },
+        })
+        .collect();
+
+    let mut named = BTreeMap::new();
+    for np in &cfg.named_parents {
+        named.insert(np.name.clone(), format_parent_url(np));
+    }
+    let outbounds = JsonOutbounds {
+        default: cfg.parents.iter().map(format_parent_url).collect(),
+        named,
+    };
+
+    let default_tunnel_ports: HashSet<String> = DEFAULT_TUNNEL_ALLOWED_PORTS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let tunnel_allowed_ports = if cfg.tunnel_allowed_port == default_tunnel_ports {
+        None
+    } else {
+        let mut nums: Vec<u16> = cfg
+            .tunnel_allowed_port
+            .iter()
+            .filter_map(|s| s.parse::<u16>().ok())
+            .collect();
+        nums.sort_unstable();
+        Some(nums.into_iter().map(PortSpec::Num).collect())
+    };
+
+    let udp_allowed_ports = if cfg.udp_allowed_port.restrict && !cfg.udp_allowed_port.allow_all {
+        let mut items = Vec::new();
+        let mut nums: Vec<u16> = cfg.udp_allowed_port.ports.iter().copied().collect();
+        nums.sort_unstable();
+        for n in nums {
+            items.push(PortSpec::Num(n));
+        }
+        for r in &cfg.udp_allowed_port.ranges {
+            items.push(PortSpec::Str(format!("{}-{}", r.min, r.max)));
+        }
+        Some(items)
+    } else if cfg.udp_allowed_port.allow_all {
+        Some(vec![PortSpec::Str("all".into())])
+    } else {
+        None
+    };
+
+    let rule_sets = cfg
+        .rule_sets
+        .iter()
+        .map(|rs| JsonRuleSet {
+            name: rs.name.clone(),
+            action: rs.action.0.clone(),
+            url: if rs.remote { rs.source.clone() } else { String::new() },
+            path: if rs.remote { String::new() } else { rs.source.clone() },
+            format: rs.format.clone(),
+        })
+        .collect();
+
+    let routing = JsonRouting {
+        always_proxy: Some(cfg.always_proxy),
+        race_delay: Some(format_go_duration(cfg.race_delay)),
+        dial_timeout: Some(format_go_duration(cfg.dial_timeout)),
+        read_timeout: Some(format_go_duration(cfg.read_timeout)),
+        detect_ssl_err: Some(cfg.detect_ssl_err),
+        http_error_code: if cfg.http_error_code != 0 {
+            Some(cfg.http_error_code)
+        } else {
+            None
+        },
+        estimate_timeout: Some(cfg.estimate_timeout),
+        estimate_target: Some(cfg.estimate_target.clone()),
+        tunnel_allowed_ports,
+        udp_allowed_ports,
+        rule_update_interval: Some(format_go_duration(cfg.rule_update_interval)),
+        rule_cache_dir: if cfg.rule_cache_dir != defaults.rule_cache_dir {
+            Some(cfg.rule_cache_dir.clone())
+        } else {
+            None
+        },
+        rule_sets,
+    };
+
+    let tproxy = JsonTproxy {
+        mark: Some(IntOrHex::Int(cfg.tproxy_mark)),
+        sniff: Some(cfg.tproxy_sniff),
+        sniff_timeout: Some(format_go_duration(cfg.tproxy_sniff_timeout)),
+    };
+
+    let allowed_clients = cfg
+        .allowed_client
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let auth = JsonAuth {
+        allowed_clients,
+        user_passwd: if cfg.user_passwd.is_empty() {
+            None
+        } else {
+            Some(cfg.user_passwd.clone())
+        },
+        user_passwd_file: if cfg.user_passwd_file.is_empty() {
+            None
+        } else {
+            Some(cfg.user_passwd_file.clone())
+        },
+        timeout: Some(format_go_duration(cfg.auth_timeout)),
+    };
+
+    let web = JsonWeb {
+        listen: if cfg.web_addr.is_empty() {
+            None
+        } else {
+            Some(cfg.web_addr.clone())
+        },
+        auth: if cfg.web_auth.is_empty() {
+            None
+        } else {
+            Some(cfg.web_auth.clone())
+        },
+        session_ttl: Some(format_session_ttl(cfg.web_session_ttl)),
+    };
+
+    let storage = JsonStorage {
+        stat_file: if cfg.stat_file != defaults.stat_file {
+            Some(cfg.stat_file.clone())
+        } else {
+            None
+        },
+        direct_file: if cfg.direct_file != defaults.direct_file {
+            Some(cfg.direct_file.clone())
+        } else {
+            None
+        },
+        blocked_file: if cfg.blocked_file != defaults.blocked_file {
+            Some(cfg.blocked_file.clone())
+        } else {
+            None
+        },
+        fault_file: if cfg.fault_file != defaults.fault_file {
+            Some(cfg.fault_file.clone())
+        } else {
+            None
+        },
+    };
+
+    let runtime = JsonRuntime {
+        core: Some(cfg.core),
+        log_file: if cfg.log_file.is_empty() {
+            None
+        } else {
+            Some(cfg.log_file.clone())
+        },
+    };
+
+    let jc = JsonConfig {
+        inbounds,
+        outbounds,
+        routing,
+        tproxy,
+        auth,
+        web,
+        storage,
+        runtime,
+    };
+
+    serde_json::to_string_pretty(&jc)
+        .map(|s| format!("{s}\n"))
+        .map_err(|e| CowError::Config(format!("failed to serialize JSON config: {e}")))
+}
+
+fn format_session_ttl(d: std::time::Duration) -> String {
+    let secs = d.as_secs();
+    if secs >= 86_400 && secs.is_multiple_of(86_400) && d.subsec_nanos() == 0 {
+        return format!("{}d", secs / 86_400);
+    }
+    format_go_duration(d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::parser::parse_config_file;
+    use std::time::Duration;
+
+    #[test]
+    fn test_strip_jsonc_preserves_urls() {
+        let raw = r#"{
+            // line comment
+            "routing": {
+                /* block comment
+                   multiline */
+                "ruleSets": [
+                    { "name": "google", "action": "proxy", "url": "https://example.com/a//b.srs", },
+                ],
+            },
+        }"#;
+        let clean = strip_jsonc(raw);
+        let v: serde_json::Value = serde_json::from_str(&clean).unwrap();
+        assert_eq!(
+            v["routing"]["ruleSets"][0]["url"],
+            "https://example.com/a//b.srs"
+        );
+    }
+
+    #[test]
+    fn test_parse_modular_json_config_full() {
+        let dir = std::env::temp_dir().join(format!("xrouter_json_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg_path = dir.join("config.json");
+        std::fs::write(
+            &cfg_path,
+            r#"{
+                // Inbounds
+                "inbounds": [
+                    { "type": "mixed", "listen": "127.0.0.1:7777" },
+                    { "type": "tproxy", "listen": "0.0.0.0:7893" },
+                ],
+                "outbounds": {
+                    "default": ["socks5://u1:p1@127.0.0.1:1080"],
+                    "named": {
+                        "proxy2": "socks5://127.0.0.1:1182",
+                    }
+                },
+                "routing": {
+                    "alwaysProxy": true,
+                    "raceDelay": "250ms",
+                    "udpAllowedPorts": [53, 443, "10000-10005"],
+                    "ruleSets": [
+                        { "name": "my-cn", "action": "direct", "url": "https://example.com/cn.srs" },
+                        { "action": "proxy2", "path": "custom.json" },
+                    ]
+                },
+                "tproxy": {
+                    "mark": "0xff",
+                    "sniff": true,
+                    "sniffTimeout": "200ms"
+                },
+                "auth": {
+                    "allowedClients": ["127.0.0.1", "192.168.1.0/24"],
+                    "timeout": "4h"
+                },
+                "web": {
+                    "listen": "127.0.0.1:7778",
+                    "auth": "admin:secret",
+                    "sessionTtl": "7d"
+                },
+                "runtime": {
+                    "core": 4
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let parsed = parse_config_file(cfg_path.to_str().unwrap(), None).unwrap();
+        let c = &parsed.config;
+        assert_eq!(c.listens.len(), 2);
+        assert_eq!(c.parents.len(), 1);
+        assert_eq!(c.named_parents.len(), 1);
+        assert_eq!(c.named_parents[0].name, "proxy2");
+        assert!(c.always_proxy);
+        assert_eq!(c.race_delay, Duration::from_millis(250));
+        assert!(c.is_udp_port_allowed(53));
+        assert!(c.is_udp_port_allowed(10002));
+        assert!(!c.is_udp_port_allowed(80));
+        assert_eq!(c.rule_sets.len(), 2);
+        assert_eq!(c.rule_sets[0].name, "my-cn");
+        assert_eq!(c.rule_sets[0].format, "srs");
+        assert_eq!(c.rule_sets[1].name, "custom");
+        assert_eq!(c.tproxy_mark, 255);
+        assert_eq!(c.tproxy_sniff_timeout, Duration::from_millis(200));
+        assert_eq!(c.allowed_client, "127.0.0.1, 192.168.1.0/24");
+        assert_eq!(c.web_addr, "127.0.0.1:7778");
+        assert_eq!(c.web_auth, "admin:secret");
+        assert_eq!(c.web_session_ttl, Duration::from_secs(7 * 86_400));
+        assert_eq!(c.core, 4);
+
+        // Unknown fields must be rejected
+        let mut dummy = Config::default();
+        assert!(parse_json_config_str(r#"{"unknownSection": {}}"#, &mut dummy, false).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_rc_to_json_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("xrouter_mig_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let rc_path = dir.join("rc");
+        std::fs::write(
+            &rc_path,
+            "listen = mixed://127.0.0.1:7777\n\
+             listen = tproxy://0.0.0.0:7893\n\
+             proxy = socks5://127.0.0.1:1181\n\
+             proxy2 = socks5://127.0.0.1:1182\n\
+             alwaysProxy = true\n\
+             udpAllowedPort = 53, 443, 10000-10010\n\
+             ruleSet = direct https://example.com/cn.srs\n\
+             ruleSet = proxy2 https://example.com/google.srs\n\
+             tproxyMark = 255\n\
+             webAddr = 0.0.0.0:7778\n\
+             webAuth = admin:pass123\n\
+             webSessionTtl = 7d\n",
+        )
+        .unwrap();
+
+        let p1 = parse_config_file(rc_path.to_str().unwrap(), None).unwrap();
+        let json_str = config_to_json_string(&p1.config).unwrap();
+        let json_path = dir.join("config.json");
+        std::fs::write(&json_path, &json_str).unwrap();
+
+        let p2 = parse_config_file(json_path.to_str().unwrap(), None).unwrap();
+        assert_eq!(p1.config.listens, p2.config.listens);
+        assert_eq!(p1.config.parents, p2.config.parents);
+        assert_eq!(p1.config.named_parents, p2.config.named_parents);
+        assert_eq!(p1.config.always_proxy, p2.config.always_proxy);
+        assert_eq!(p1.config.udp_allowed_port, p2.config.udp_allowed_port);
+        assert_eq!(p1.config.rule_sets, p2.config.rule_sets);
+        assert_eq!(p1.config.tproxy_mark, p2.config.tproxy_mark);
+        assert_eq!(p1.config.web_addr, p2.config.web_addr);
+        assert_eq!(p1.config.web_auth, p2.config.web_auth);
+        assert_eq!(p1.config.web_session_ttl, p2.config.web_session_ttl);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

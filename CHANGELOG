@@ -1,3 +1,8 @@
+1.1.0 (2026-12-06)
+    * WebUI 7-day persistent login via HMAC-SHA256 signed HttpOnly cookie, built-in login overlay, and logout button (configurable via web.sessionTtl, default 7d; Basic Auth remains supported)
+    * Modular JSON/JSONC configuration (`config.json`) split into 8 clear top-level sections (`inbounds`, `outbounds`, `routing`, `tproxy`, `auth`, `web`, `storage`, `runtime`) with strict unknown-field checking
+    * Automatic detection of `.json`/`.jsonc` vs legacy `rc` config files, `-c`/`--config` flag alias, and `xrouter migrate` subcommand to convert legacy `rc` into `config.json`
+
 1.0.1 (2026-12-05)
     * Add exponential backoff cooldown for named TPROXY UDP upstreams and share cooldown across fallback flows
     * Evict dedicated TPROXY UDP upstream slots immediately when SOCKS5 control connection closes (EOF)

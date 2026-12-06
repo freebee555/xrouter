@@ -117,9 +117,63 @@ async fn test_web_auth_csrf_status_rule_diagnose_and_faults() {
         .build()
         .unwrap();
 
-    // 1. Unauthenticated request must fail with 401
+    // 1. Unauthenticated request must fail with 401, while /api/auth/me reports authRequired=true
     let r = client.get(format!("{base}/api/status")).send().await.unwrap();
     assert_eq!(r.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let me_resp = client.get(format!("{base}/api/auth/me")).send().await.unwrap();
+    assert_eq!(me_resp.status(), reqwest::StatusCode::OK);
+    let me_bytes = me_resp.bytes().await.unwrap();
+    let me_json: serde_json::Value = serde_json::from_slice(&me_bytes).unwrap();
+    assert_eq!(me_json["authRequired"], true);
+    assert_eq!(me_json["authenticated"], false);
+    assert_eq!(me_json["sessionTtlSec"], 7 * 86_400);
+
+    // 1b. POST /api/login issues 7-day HttpOnly session cookie, usable without Basic Auth
+    let login_resp = client
+        .post(format!("{base}/api/login"))
+        .header("X-XROUTER-CSRF", "1")
+        .header("Content-Type", "application/json")
+        .body(r#"{"username":"admin","password":"s3cr3t"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status(), reqwest::StatusCode::OK);
+    let set_cookie = login_resp
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(set_cookie.contains("xrouter_session="));
+    assert!(set_cookie.contains("Max-Age=604800"));
+    assert!(set_cookie.contains("HttpOnly"));
+    let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+
+    let cookie_status = client
+        .get(format!("{base}/api/status"))
+        .header("Cookie", &cookie_pair)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cookie_status.status(), reqwest::StatusCode::OK);
+
+    let logout_resp = client
+        .post(format!("{base}/api/logout"))
+        .header("X-XROUTER-CSRF", "1")
+        .header("Cookie", &cookie_pair)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout_resp.status(), reqwest::StatusCode::OK);
+    let clear_cookie = logout_resp
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(clear_cookie.contains("Max-Age=0"));
 
     // 2. GET / returns web_ui.html
     let r = client

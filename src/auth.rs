@@ -338,6 +338,23 @@ impl AuthManager {
         }))
     }
 
+    pub fn has_user(&self, user: &str) -> bool {
+        self.users.contains_key(user)
+    }
+
+    pub fn session_key_material(&self) -> Vec<u8> {
+        let mut entries: Vec<(&String, &AuthUser)> = self.users.iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        let mut out = Vec::new();
+        for (u, au) in entries {
+            out.extend_from_slice(u.as_bytes());
+            out.push(b':');
+            out.extend_from_slice(au.passwd.as_bytes());
+            out.push(b'\n');
+        }
+        out
+    }
+
     pub fn auth_ip(&self, client_ip: &str) -> bool {
         let clean = client_ip.trim_start_matches('[').trim_end_matches(']');
         let Ok(ip) = clean.parse::<IpAddr>() else {

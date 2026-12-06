@@ -7,6 +7,7 @@ pub enum CliCommand {
     Run(RunArgs),
     Check(CheckArgs),
     Doctor(DoctorArgs),
+    Migrate(MigrateArgs),
     Help,
 }
 
@@ -55,6 +56,13 @@ impl Default for RunArgs {
 pub struct CheckArgs {
     pub rc_file: Option<String>,
     pub json: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MigrateArgs {
+    pub rc_file: Option<String>,
+    pub out_file: Option<String>,
+    pub force: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,6 +124,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
         match first.as_str() {
             "check" => return Ok(CliCommand::Check(parse_check_args(&args[1..])?)),
             "doctor" => return Ok(CliCommand::Doctor(parse_doctor_args(&args[1..])?)),
+            "migrate" => return Ok(CliCommand::Migrate(parse_migrate_args(&args[1..])?)),
             _ => {}
         }
     }
@@ -130,7 +139,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
         };
         match name {
             "h" | "help" => return Ok(CliCommand::Help),
-            "rc" => out.rc_file = Some(take_value(name, inline, args, &mut i)?),
+            "rc" | "c" | "config" => out.rc_file = Some(take_value(name, inline, args, &mut i)?),
             "listen" => out.listen = Some(take_value(name, inline, args, &mut i)?),
             "core" => {
                 let v = take_value(name, inline, args, &mut i)?;
@@ -212,7 +221,7 @@ pub fn parse_check_args(args: &[String]) -> Result<CheckArgs, String> {
             return Err(format!("unexpected argument in check: {arg:?}"));
         };
         match name {
-            "rc" => out.rc_file = Some(take_value(name, inline, args, &mut i)?),
+            "rc" | "c" | "config" => out.rc_file = Some(take_value(name, inline, args, &mut i)?),
             "json" => {
                 out.json = match inline {
                     Some(v) => parse_bool_str(v)?,
@@ -236,7 +245,7 @@ pub fn parse_doctor_args(args: &[String]) -> Result<DoctorArgs, String> {
             return Err(format!("unexpected argument in doctor: {arg:?}"));
         };
         match name {
-            "rc" => out.rc_file = Some(take_value(name, inline, args, &mut i)?),
+            "rc" | "c" | "config" => out.rc_file = Some(take_value(name, inline, args, &mut i)?),
             "json" => {
                 out.json = match inline {
                     Some(v) => parse_bool_str(v)?,
@@ -256,17 +265,42 @@ pub fn parse_doctor_args(args: &[String]) -> Result<DoctorArgs, String> {
     Ok(out)
 }
 
+pub fn parse_migrate_args(args: &[String]) -> Result<MigrateArgs, String> {
+    let mut out = MigrateArgs::default();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        let Some((name, inline)) = split_flag_token(arg) else {
+            return Err(format!("unexpected argument in migrate: {arg:?}"));
+        };
+        match name {
+            "rc" | "c" | "config" => out.rc_file = Some(take_value(name, inline, args, &mut i)?),
+            "out" | "o" => out.out_file = Some(take_value(name, inline, args, &mut i)?),
+            "force" | "f" => {
+                out.force = match inline {
+                    Some(v) => parse_bool_str(v)?,
+                    None => true,
+                };
+            }
+            "h" | "help" => return Err("help".into()),
+            other => return Err(format!("flag provided but not defined: -{other}")),
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
 pub fn print_usage() {
     eprintln!(
         "Usage of xrouter:\n  \
-         -rc string         config file, defaults to $HOME/.xrouter/rc on Unix, ./rc.txt on Windows\n  \
+         -c / -rc string    config file (JSON/JSONC or legacy rc), defaults to $HOME/.xrouter/config.json or rc\n  \
          -listen string     listen address, disables listen in config\n  \
          -core int          number of cores to use (default 2)\n  \
          -logFile string    write output to file\n  \
          -version           print version\n  \
          -estimate          enable/disable estimate timeout (default true)\n  \
          -web string        web dashboard listen address (e.g. 0.0.0.0:7778)\n  \
-         -webAuth string    web dashboard HTTP Basic auth (user:password)\n  \
+         -webAuth string    web dashboard auth (user:password)\n  \
          -info              info log (default true)\n  \
          -debug             debug log\n  \
          -err               error log (default true)\n  \
@@ -275,8 +309,9 @@ pub fn print_usage() {
          -v                 more info in request/response logging\n  \
          -color             colorize log output\n\n\
          Subcommands:\n  \
-         xrouter check [-rc ...] [-json]\n  \
-         xrouter doctor [-rc ...] [-json] [-timeout 5s] [-target host:port]"
+         xrouter check [-c ...] [-json]\n  \
+         xrouter doctor [-c ...] [-json] [-timeout 5s] [-target host:port]\n  \
+         xrouter migrate [-c ...] [-out config.json] [-force]"
     );
 }
 
@@ -344,6 +379,37 @@ mod tests {
                 assert_eq!(d.target, "example.com:443");
             }
             _ => panic!("expected Doctor"),
+        }
+
+        let margs: Vec<String> = [
+            "migrate",
+            "--config",
+            "/tmp/rc",
+            "-out",
+            "/tmp/config.json",
+            "-force",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        match parse_cli_args(&margs).unwrap() {
+            CliCommand::Migrate(m) => {
+                assert_eq!(m.rc_file.as_deref(), Some("/tmp/rc"));
+                assert_eq!(m.out_file.as_deref(), Some("/tmp/config.json"));
+                assert!(m.force);
+            }
+            _ => panic!("expected Migrate"),
+        }
+
+        let cargs: Vec<String> = ["-c", "/tmp/config.json"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        match parse_cli_args(&cargs).unwrap() {
+            CliCommand::Run(r) => {
+                assert_eq!(r.rc_file.as_deref(), Some("/tmp/config.json"));
+            }
+            _ => panic!("expected Run"),
         }
     }
 }

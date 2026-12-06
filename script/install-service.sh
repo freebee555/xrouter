@@ -108,29 +108,42 @@ install -m 0755 "$BIN_PATH" "$INSTALL_BIN"
 mkdir -p "$CONF_DIR"
 touch "$CONF_DIR/direct" "$CONF_DIR/blocked"
 
-if [[ ! -f "$CONF_DIR/rc" ]]; then
-    WEB_PASS="$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 16 || echo 'changeme123')"
-    cat > "$CONF_DIR/rc" <<EOF
-# Managed by install-service.sh
-listen = $PROXY_LISTEN
-proxy = $PARENT_SOCKS
-raceDelay = 500ms
-
-# Embedded Web status & routing dashboard
-webAddr = $WEB_LISTEN
-webAuth = admin:$WEB_PASS
-EOF
-    chmod 0600 "$CONF_DIR/rc"
-    GENERATED_CRED="admin:$WEB_PASS"
-else
-    echo "Keeping existing config at $CONF_DIR/rc"
+if [[ -f "$CONF_DIR/config.json" ]]; then
+    CONF_FILE="$CONF_DIR/config.json"
+    echo "Keeping existing config at $CONF_FILE"
     GENERATED_CRED=""
+elif [[ -f "$CONF_DIR/rc" ]]; then
+    CONF_FILE="$CONF_DIR/rc"
+    echo "Keeping existing config at $CONF_FILE"
+    GENERATED_CRED=""
+else
+    CONF_FILE="$CONF_DIR/config.json"
+    WEB_PASS="$(tr -dc 'A-Za-z0-9' </dev/urandom | head -c 16 || echo 'changeme123')"
+    cat > "$CONF_FILE" <<EOF
+{
+  "inbounds": [
+    { "type": "mixed", "listen": "$PROXY_LISTEN" }
+  ],
+  "outbounds": {
+    "default": [
+      "$PARENT_SOCKS"
+    ]
+  },
+  "routing": {
+    "raceDelay": "500ms"
+  },
+  "web": {
+    "listen": "$WEB_LISTEN",
+    "auth": "admin:$WEB_PASS",
+    "sessionTtl": "7d"
+  }
+}
+EOF
+    chmod 0600 "$CONF_FILE"
+    GENERATED_CRED="admin:$WEB_PASS"
 fi
 
-if [[ -f "$REPO_ROOT/doc/systemd/xrouter.service" ]]; then
-    install -m 0644 "$REPO_ROOT/doc/systemd/xrouter.service" "$SERVICE_FILE"
-else
-    cat > "$SERVICE_FILE" <<EOF
+cat > "$SERVICE_FILE" <<EOF
 [Unit]
 Description=xRouter Smart HTTP/SOCKS5/TPROXY Proxy and Web Dashboard
 After=network-online.target
@@ -138,7 +151,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=$INSTALL_BIN -rc $CONF_DIR/rc
+ExecStart=$INSTALL_BIN -c $CONF_FILE
 ExecReload=/bin/kill -HUP \$MAINPID
 Restart=on-failure
 RestartSec=3
@@ -148,7 +161,6 @@ AmbientCapabilities=CAP_NET_ADMIN
 [Install]
 WantedBy=multi-user.target
 EOF
-fi
 
 systemctl daemon-reload
 systemctl enable --now xrouter
@@ -157,7 +169,7 @@ systemctl restart xrouter
 echo ""
 echo "=== xRouter v${VERSION} installed & started ==="
 echo "Service status  : systemctl status xrouter"
-echo "Config file     : $CONF_DIR/rc"
+echo "Config file     : $CONF_FILE"
 echo "Proxy listen    : $PROXY_LISTEN"
 echo "Web dashboard   : http://<server-ip>:${WEB_LISTEN##*:}"
 if [[ -n "$GENERATED_CRED" ]]; then
