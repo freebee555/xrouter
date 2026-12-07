@@ -13,7 +13,7 @@
 
 # Note: this script requires sudo in order to run xRouter as the specified
 # user. Please change the following variables in order to use this script.
-# xRouter searches for rc/direct/blocked/stat files under user's $HOME/.xrouter/ directory.
+# xRouter searches for config.json/rc/direct.sites/proxy.sites/stat files under user's $HOME/.xrouter/ directory.
 BIN=/usr/local/bin/xrouter
 USER=usr
 GROUP=grp

@@ -31,10 +31,16 @@
     "ruleUpdateInterval": "24h",
     "ruleCacheDir": "~/.xrouter/rules",
     "ruleSets": [
+      // 所有直连、代理、屏蔽规则均需通过 config.json（ruleSets）或 direct.sites / proxy.sites 配置（程序不内置默认名单）
       // {
       //   "name": "ads",
       //   "action": "block",
       //   "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs"
+      // },
+      // {
+      //   "name": "private",
+      //   "action": "direct",
+      //   "url": "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/private.srs"
       // },
       // {
       //   "name": "geosite-cn",
@@ -65,11 +71,11 @@
     "sessionTtl": "7d"
   },
 
-  // 7. 持久化文件路径（省略或留空时默认位于配置文件同目录）
+  // 7. 持久化文件路径（省略或留空时默认位于配置文件同目录：stat / direct.sites / proxy.sites / faults.json）
   "storage": {
     "statFile": "",
     "directFile": "",
-    "blockedFile": "",
+    "proxyFile": "",
     "faultFile": ""
   },
 

@@ -2,7 +2,7 @@
 
 xRouter 是一个基于 Rust 构建的智能 HTTP / SOCKS5 / Mixed / TPROXY 路由代理服务器，能够自动识别直连受阻或不可达的站点，并仅对需要转发的流量动态调度上游代理，同时支持自定义规则集分流与内置 Web 状态诊断面板。
 
-当前版本：V1.2 (`1.2.2`)
+当前版本：V1.3 (`1.3.0`)
 
 ## 核心功能
 
@@ -180,18 +180,18 @@ table inet xrouter_tproxy {
 
 ## 手动指定直连与强制代理域名
 
-配置文件所在目录下的 `direct` 和 `blocked` 文件用于手动指定域名（支持每 5 秒自动热重载及 Unix `SIGHUP` 信号立即重载）。Windows 下文件名为 `direct.txt` 和 `blocked.txt`。
+配置文件所在目录下的 `direct.sites` 和 `proxy.sites` 文件用于手动指定域名或 IP（支持每 5 秒自动热重载及 Unix `SIGHUP` 信号立即重载）。
 
-每行一个域名：
+每行一个条目：
 
 - 二级域名如 `example.com` 匹配 `*.example.com`
 - `com.hk`、`edu.cn` 等双后缀域按主域名规则匹配
-- 三级及以上子域名做精确匹配，如 `sub.example.com`
+- 三级及以上子域名或 IP 做精确匹配，如 `sub.example.com`
 
 ## 路由工作原理
 
 1. 客户端请求到达 xRouter
-2. 依次检查手动名单（`direct`/`blocked`）、自定义 `ruleSet`、全局策略及历史学习统计
+2. 依次检查手动名单（`direct.sites`/`proxy.sites`）、自定义 `ruleSet`、全局策略及历史学习统计（程序内不内置任何直连/代理域名或 IP 列表）
 3. 已知直连可达 → 直接连接目标服务器
 4. 已知直连受阻 → 通过上游代理连接
 5. 未知站点 → 优先直连探测（或按 `raceDelay` 进行错峰竞速），出现直连异常则切换至上游代理并记录临时状态

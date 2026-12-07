@@ -36,7 +36,7 @@ async fn test_http_post_not_retried_on_server_eof_via_duplex() {
         race_delay: Duration::ZERO,
         stat_file: String::new(),
         direct_file: String::new(),
-        blocked_file: String::new(),
+        proxy_file: String::new(),
         fault_file: String::new(),
         ..Config::default()
     };
@@ -86,7 +86,7 @@ async fn test_http_get_and_pac_and_mixed_dispatch() {
         race_delay: Duration::ZERO,
         stat_file: String::new(),
         direct_file: String::new(),
-        blocked_file: String::new(),
+        proxy_file: String::new(),
         fault_file: String::new(),
         listens: vec![ListenConfig::Mixed {
             addr: "127.0.0.1:7777".into(),
@@ -181,7 +181,7 @@ async fn test_socks5_auth_and_parent_proxy_chain() {
     up_cfg.tunnel_allowed_port.insert(target_addr.port().to_string());
     up_cfg.stat_file.clear();
     up_cfg.direct_file.clear();
-    up_cfg.blocked_file.clear();
+    up_cfg.proxy_file.clear();
     up_cfg.fault_file.clear();
     let up_state = AppState::build(up_cfg).unwrap();
     let up_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -202,7 +202,7 @@ async fn test_socks5_auth_and_parent_proxy_chain() {
         always_proxy: true,
         stat_file: String::new(),
         direct_file: String::new(),
-        blocked_file: String::new(),
+        proxy_file: String::new(),
         fault_file: String::new(),
         parents: vec![ParentProxyConfig {
             name: String::new(),
@@ -258,7 +258,7 @@ fn test_route_decision_priority_and_pool_key_isolation() {
         always_proxy: false,
         stat_file: String::new(),
         direct_file: String::new(),
-        blocked_file: String::new(),
+        proxy_file: String::new(),
         fault_file: String::new(),
         ..Config::default()
     };

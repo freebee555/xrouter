@@ -35,8 +35,8 @@ pub fn route_pool_key(host_port: &str, decision: &RouteDecision) -> String {
     }
 }
 
-/// Shared routing policy for TCP/HTTP tunnels, SOCKS5 UDP associations, and TPROXY:
-/// explicit direct/blocked > custom ruleSets > alwaysProxy > implicit local/direct > learned stats.
+/// Shared routing policy for TCP/HTTP tunnels, SOCKS5 UDP associations, TPROXY, and DNS:
+/// explicit direct/proxy > custom ruleSets > alwaysProxy > learned stats.
 #[allow(clippy::too_many_arguments)]
 pub fn decide_initial_route(
     url: Option<&Url>,
@@ -57,10 +57,10 @@ pub fn decide_initial_route(
                     proxy_name: String::new(),
                 };
             }
-            if vc.always_blocked() {
+            if vc.always_proxy() {
                 return RouteDecision {
                     mode: RouteMode::ProxyOnly,
-                    reason: "always-blocked".into(),
+                    reason: "user-proxy".into(),
                     proxy_name: String::new(),
                 };
             }
@@ -114,17 +114,17 @@ pub fn decide_initial_route(
                 proxy_name: String::new(),
             };
         }
-        if vc.as_blocked() && has_parent {
-            if vc.as_temp_blocked() {
+        if vc.as_proxy() && has_parent {
+            if vc.as_temp_proxy() {
                 return RouteDecision {
                     mode: RouteMode::ProxyOnly,
-                    reason: "temp-blocked".into(),
+                    reason: "temp-proxy".into(),
                     proxy_name: String::new(),
                 };
             }
             return RouteDecision {
                 mode: RouteMode::ProxyWithDirectFallback,
-                reason: "learned-blocked".into(),
+                reason: "learned-proxy".into(),
                 proxy_name: String::new(),
             };
         }
@@ -158,7 +158,7 @@ pub fn is_io_conn_reset(err: &std::io::Error) -> bool {
     )
 }
 
-pub fn maybe_blocked_io(err: &std::io::Error, has_parent: bool) -> bool {
+pub fn maybe_proxy_io(err: &std::io::Error, has_parent: bool) -> bool {
     if !has_parent {
         return false;
     }

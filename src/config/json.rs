@@ -139,7 +139,7 @@ pub struct JsonStorage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direct_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub blocked_file: Option<String>,
+    pub proxy_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fault_file: Option<String>,
 }
@@ -681,12 +681,12 @@ pub fn parse_json_config_str(content: &str, cfg: &mut Config, cmd_has_listen: bo
             cfg.direct_file = p;
         }
     }
-    if let Some(ref s) = jc.storage.blocked_file {
+    if let Some(ref s) = jc.storage.proxy_file {
         if !s.trim().is_empty() {
             let p = expand_tilde(s.trim());
             is_file_exists(&p)
-                .map_err(|e| CowError::Config(format!("storage.blockedFile: {e}")))?;
-            cfg.blocked_file = p;
+                .map_err(|e| CowError::Config(format!("storage.proxyFile: {e}")))?;
+            cfg.proxy_file = p;
         }
     }
     if let Some(ref s) = jc.storage.fault_file {
@@ -1047,8 +1047,8 @@ pub fn config_to_json_string(cfg: &Config) -> Result<String> {
         } else {
             None
         },
-        blocked_file: if cfg.blocked_file != defaults.blocked_file {
-            Some(cfg.blocked_file.clone())
+        proxy_file: if cfg.proxy_file != defaults.proxy_file {
+            Some(cfg.proxy_file.clone())
         } else {
             None
         },
@@ -1249,10 +1249,13 @@ mod tests {
         assert_eq!(c.web_auth, "admin:secret");
         assert_eq!(c.web_session_ttl, Duration::from_secs(7 * 86_400));
         assert_eq!(c.core, 4);
+        assert!(c.direct_file.ends_with("direct.sites"));
+        assert!(c.proxy_file.ends_with("proxy.sites"));
 
-        // Unknown fields must be rejected
+        // Unknown fields (including legacy storage.blockedFile) must be rejected
         let mut dummy = Config::default();
         assert!(parse_json_config_str(r#"{"unknownSection": {}}"#, &mut dummy, false).is_err());
+        assert!(parse_json_config_str(r#"{"storage": {"blockedFile": "blocked"}}"#, &mut dummy, false).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

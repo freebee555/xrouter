@@ -15,7 +15,7 @@ use crate::inbound::http_proto::{
 use crate::inbound::relay::{relay_tunnel_with_retry, server_read_timeout};
 use crate::observability::events::RouteEvent;
 use crate::pac::pac_url_for_addr;
-use crate::route::decision::{decide_initial_route, maybe_blocked_io, route_pool_key, RouteMode};
+use crate::route::decision::{decide_initial_route, maybe_proxy_io, route_pool_key, RouteMode};
 use crate::route::race::{describe_route_failure, route_connect_with_meta};
 use crate::route::sitestat::VisitCnt;
 use crate::state::AppState;
@@ -342,7 +342,7 @@ pub async fn handle_http_client<S>(
                     }
                     if req.too_many_retry() {
                         if sv_opt.as_ref().is_some_and(|s| s.maybe_fake()) {
-                            state.site_stat.temp_blocked(&req.url, !state.parents.empty());
+                            state.site_stat.mark_temp_proxy(&req.url, !state.parents.empty());
                             req.try_cnt = 0;
                             continue;
                         }
@@ -412,7 +412,7 @@ async fn get_server_conn<S: AsyncWrite + Unpin>(
             host_port: req.url.host_port.clone(),
             domain: req.url.domain.clone(),
             client: client_ip.to_string(),
-            action: "blocked".to_string(),
+            action: "block".to_string(),
             reason: decision.reason,
             ..Default::default()
         });
@@ -518,7 +518,7 @@ where
 
     if let Err(e) = sv.write_all(req.raw_request()).await {
         if sv.maybe_fake() {
-            state.site_stat.temp_blocked(&req.url, has_parent);
+            state.site_stat.mark_temp_proxy(&req.url, has_parent);
         }
         return Err((Some(sv), ReqFailure::Retry(e.to_string())));
     }
@@ -534,7 +534,7 @@ where
         {
             if let CowError::Io(ref ioe) = e {
                 if sv.maybe_fake() && ioe.kind() == std::io::ErrorKind::ConnectionReset {
-                    state.site_stat.temp_blocked(&req.url, has_parent);
+                    state.site_stat.mark_temp_proxy(&req.url, has_parent);
                 }
                 return Err((Some(sv), ReqFailure::Retry(ioe.to_string())));
             }
@@ -570,16 +570,16 @@ where
                 e,
                 CowError::Io(ref ioe) if ioe.kind() == std::io::ErrorKind::UnexpectedEof
             );
-            let is_blocked = match &e {
+            let need_proxy = match &e {
                 CowError::CustomHttpErr => state.config.http_error_code > 0 && has_parent,
-                CowError::Io(ioe) => maybe_blocked_io(ioe, has_parent),
+                CowError::Io(ioe) => maybe_proxy_io(ioe, has_parent),
                 _ => false,
             };
             if is_eof {
                 return Err((Some(sv_inner), ReqFailure::Retry(e.to_string())));
             }
-            if sv_inner.maybe_fake() && is_blocked {
-                state.site_stat.temp_blocked(&req.url, has_parent);
+            if sv_inner.maybe_fake() && need_proxy {
+                state.site_stat.mark_temp_proxy(&req.url, has_parent);
                 return Err((Some(sv_inner), ReqFailure::Retry(e.to_string())));
             }
             if req.response_not_sent() {
@@ -616,9 +616,9 @@ where
         .await
         {
             if let CowError::Io(ref ioe) = e {
-                if sv_reader.get_ref().maybe_fake() && maybe_blocked_io(ioe, has_parent) {
+                if sv_reader.get_ref().maybe_fake() && maybe_proxy_io(ioe, has_parent) {
                     let sv_inner = sv_reader.into_inner();
-                    state.site_stat.temp_blocked(&req.url, has_parent);
+                    state.site_stat.mark_temp_proxy(&req.url, has_parent);
                     return Err((Some(sv_inner), ReqFailure::Retry(ioe.to_string())));
                 }
             }

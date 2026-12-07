@@ -5,7 +5,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::observability::events::RouteEvent;
-use crate::route::decision::maybe_blocked_io;
+use crate::route::decision::maybe_proxy_io;
 use crate::route::race::route_connect_with_meta;
 use crate::route::sitestat::VisitCnt;
 use crate::route::timeout::{MAX_TIMEOUT, MIN_READ_TIMEOUT};
@@ -28,7 +28,7 @@ pub fn can_replay_tunnel_bytes(buf: &[u8]) -> bool {
 
 pub fn server_read_timeout(state: &AppState, site_info: &VisitCnt) -> Duration {
     let to = state.timeouts.read_timeout();
-    if site_info.once_blocked() && to > crate::config::DEFAULT_READ_TIMEOUT {
+    if site_info.once_proxy() && to > crate::config::DEFAULT_READ_TIMEOUT {
         MIN_READ_TIMEOUT
     } else if site_info.as_direct() {
         MAX_TIMEOUT
@@ -86,7 +86,7 @@ pub async fn relay_bidirectional<C>(
                         if sv_direct {
                             sv_site_info.direct_visit(network_bad);
                         } else {
-                            sv_site_info.blocked_visit(network_bad);
+                            sv_site_info.proxy_visit(network_bad);
                         }
                     }
                 }
@@ -217,14 +217,14 @@ pub async fn relay_tunnel_with_retry<C>(
                                 sv.tls_cert_checked.store(true, Ordering::Release);
                             } else if let Some(desc) = detect_tls_client_cert_alert(chunk) {
                                 sv.tls_cert_checked.store(true, Ordering::Release);
-                                state.site_stat.temp_blocked(url, has_parent);
+                                state.site_stat.mark_temp_proxy(url, has_parent);
                                 state.events.record(RouteEvent {
                                     protocol: protocol.to_string(),
                                     host: url.host.clone(),
                                     host_port: url.host_port.clone(),
                                     domain: url.domain.clone(),
                                     client: client_ip.to_string(),
-                                    action: "temp-blocked".to_string(),
+                                    action: "temp-proxy".to_string(),
                                     reason: format!("tls-client-cert-alert-{desc}"),
                                     upstream: "direct".to_string(),
                                     ..Default::default()
@@ -258,7 +258,7 @@ pub async fn relay_tunnel_with_retry<C>(
                             && sv.client_sent_tls.load(Ordering::Acquire)
                             && has_parent
                         {
-                            state.site_stat.temp_blocked(url, has_parent);
+                            state.site_stat.mark_temp_proxy(url, has_parent);
                             state.events.record(RouteEvent {
                                 protocol: protocol.to_string(),
                                 host: url.host.clone(),
@@ -301,7 +301,7 @@ pub async fn relay_tunnel_with_retry<C>(
                             && has_parent
                         {
                             if let Some(reason) = detect_tls_hijack_server_reply(data) {
-                                state.site_stat.temp_blocked(url, has_parent);
+                                state.site_stat.mark_temp_proxy(url, has_parent);
                                 state.events.record(RouteEvent {
                                     protocol: protocol.to_string(),
                                     host: url.host.clone(),
@@ -329,8 +329,8 @@ pub async fn relay_tunnel_with_retry<C>(
                         // we can continue in this loop (which already has read_to=None once maybe_fake() is false).
                     }
                     Err(e) => {
-                        if sv.maybe_fake() && maybe_blocked_io(&e, has_parent) {
-                            state.site_stat.temp_blocked(url, has_parent);
+                        if sv.maybe_fake() && maybe_proxy_io(&e, has_parent) {
+                            state.site_stat.mark_temp_proxy(url, has_parent);
                             retry_reason = Some(e.to_string());
                         }
                         break;

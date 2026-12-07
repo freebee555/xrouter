@@ -108,17 +108,17 @@ listen = http://127.0.0.1:7777
 #tproxySniff = true
 #tproxySniffTimeout = 150ms
 
-# 修改 stat/blocked/direct 文件路径，如不指定，默认在配置文件所在目录下
+# 修改 stat/proxy.sites/direct.sites 文件路径，如不指定，默认在配置文件所在目录下
 #statFile = <dir to rc file>/stat
-#blockedFile = <dir to rc file>/blocked
-#directFile = <dir to rc file>/direct
+#proxyFile = <dir to rc file>/proxy.sites
+#directFile = <dir to rc file>/direct.sites
 
 #############################
 # 自定义规则集分流（支持 JSON 与 SRS 二进制规则集）
 #############################
 
 # 语法：ruleSet = <direct|proxy|proxy1|proxy2|...|block> <在线URL或本地路径> [json|srs]
-# 可重复配置多行，按书写顺序匹配；优先级：手动 direct/blocked > ruleSet > alwaysProxy > 自动学习
+# 可重复配置多行，按书写顺序匹配；优先级：手动 direct.sites/proxy.sites > ruleSet > alwaysProxy > 自动学习
 # 若指定 proxy / proxy1 / proxy2...，连接失败后不 fallback 到 direct 或其他代理
 # 留空格式时根据 .json/.srs 后缀或文件魔数自动识别；ip_cidr 仅匹配纯 IP 目标（不强制本地 DNS 解析）
 #ruleSet = block https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs

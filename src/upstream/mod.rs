@@ -118,7 +118,7 @@ impl UpstreamConn {
         if self.direct {
             self.site_info.direct_visit(network_bad);
         } else {
-            self.site_info.blocked_visit(network_bad);
+            self.site_info.proxy_visit(network_bad);
         }
     }
 

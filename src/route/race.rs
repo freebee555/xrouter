@@ -20,7 +20,7 @@ pub async fn connect_direct(
         MAX_TIMEOUT
     } else {
         let cur = state.timeouts.dial_timeout();
-        if site_info.once_blocked() && cur >= crate::route::timeout::DEFAULT_DIAL_TIMEOUT {
+        if site_info.once_proxy() && cur >= crate::route::timeout::DEFAULT_DIAL_TIMEOUT {
             MIN_DIAL_TIMEOUT
         } else if site_info.as_direct() {
             MAX_TIMEOUT
@@ -100,7 +100,7 @@ pub async fn race_connect(
     site_info: &Arc<VisitCnt>,
 ) -> (Result<UpstreamConn>, &'static str) {
     let mut delay = state.config.race_delay;
-    if site_info.once_blocked() && delay > Duration::from_millis(250) {
+    if site_info.once_proxy() && delay > Duration::from_millis(250) {
         delay /= 2;
     }
 
@@ -115,7 +115,7 @@ pub async fn race_connect(
                 return (res, "race-direct");
             }
             if let Ok(pconn) = connect_default_parent(state, url, site_info).await {
-                state.site_stat.temp_blocked(url, !state.parents.empty());
+                state.site_stat.mark_temp_proxy(url, !state.parents.empty());
                 return (Ok(pconn), "direct-fallback");
             }
             return (res, "race-failed");
@@ -135,7 +135,7 @@ pub async fn race_connect(
             }
             match parent_fut.await {
                 Ok(pconn) => {
-                    state.site_stat.temp_blocked(url, !state.parents.empty());
+                    state.site_stat.mark_temp_proxy(url, !state.parents.empty());
                     (Ok(pconn), "direct-fallback")
                 }
                 Err(_) => (dres, "race-failed"),
@@ -184,7 +184,7 @@ pub async fn route_connect_with_meta(
     let res: Result<UpstreamConn> = match decision.mode {
         RouteMode::Block => {
             state.traffic.inc_blocked();
-            action = "blocked";
+            action = "block";
             Err(CowError::BlockedByRule)
         }
         RouteMode::ProxyOnly => {
@@ -201,7 +201,7 @@ pub async fn route_connect_with_meta(
                 Ok(c) => Ok(c),
                 Err(_) => {
                     action = "direct";
-                    reason = "blocked-fallback-direct".to_string();
+                    reason = "proxy-fallback-direct".to_string();
                     connect_direct(state, url, site_info).await
                 }
             }
@@ -235,7 +235,7 @@ pub async fn route_connect_with_meta(
                     }
                     Err(d_err) => {
                         if let Ok(pc) = connect_default_parent(state, url, site_info).await {
-                            state.site_stat.temp_blocked(url, has_parent);
+                            state.site_stat.mark_temp_proxy(url, has_parent);
                             action = "proxy";
                             reason = "direct-fallback".to_string();
                             Ok(pc)
@@ -267,7 +267,7 @@ pub async fn route_connect_with_meta(
                 ev.upstream = conn.upstream_key.clone();
             }
             Err(CowError::BlockedByRule) => {
-                ev.action = "blocked".to_string();
+                ev.action = "block".to_string();
             }
             Err(e) => {
                 ev.action = "failed".to_string();
@@ -305,14 +305,14 @@ pub fn describe_route_failure(
     if state.config.always_proxy {
         return "Parent proxy connection failed, always use parent proxy.".to_string();
     }
-    if site_info.as_blocked() && has_parent {
-        if site_info.always_blocked() {
-            return "Parent proxy connection failed, always blocked site.".to_string();
+    if site_info.as_proxy() && has_parent {
+        if site_info.always_proxy() {
+            return "Parent proxy connection failed (user-proxy site).".to_string();
         }
-        if site_info.as_temp_blocked() {
-            return "Parent proxy connection failed, temporarily blocked site.".to_string();
+        if site_info.as_temp_proxy() {
+            return "Parent proxy connection failed (temp-proxy site).".to_string();
         }
-        return "Parent proxy and direct connection failed, maybe blocked site.".to_string();
+        return "Parent proxy and direct connection failed.".to_string();
     }
     if !has_parent {
         return "Direct connection failed, no parent proxy.".to_string();
@@ -320,5 +320,5 @@ pub fn describe_route_failure(
     if site_info.always_direct() {
         return "Direct connection failed, always direct site.".to_string();
     }
-    "Direct and parent proxy connection failed, maybe blocked site.".to_string()
+    "Direct and parent proxy connection failed.".to_string()
 }

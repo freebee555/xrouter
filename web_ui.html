@@ -124,7 +124,8 @@
   .act-race-direct { background: var(--teal-bg); color: var(--teal); }
   .act-race-proxy { background: var(--indigo-bg); color: var(--indigo); }
   .act-retry-proxy { background: var(--amber-bg); color: var(--amber); }
-  .act-blocked { background: #fae8ff; color: #a21caf; }
+  .act-temp-proxy { background: var(--amber-bg); color: var(--amber); }
+  .act-block { background: #fae8ff; color: #a21caf; }
   .act-failed { background: var(--red-bg); color: var(--red); }
   .rules-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; }
   .rule-row {
@@ -215,14 +216,14 @@
       <div class="kv"><span>总流量 (↑ / ↓)</span><span id="totTrafficVal" class="mono">0 B / 0 B</span></div>
       <div class="kv"><span>实时速率 (↑ / ↓)</span><span id="rateTrafficVal" class="mono">0 B/s / 0 B/s</span></div>
       <div class="kv"><span>直连 / 代理流量</span><span id="splitTrafficVal" class="mono">0 B / 0 B</span></div>
-      <div class="kv"><span>累计拦截 (block)</span><span id="blockedReqVal" class="mono">0</span></div>
+      <div class="kv"><span>累计屏蔽 (block)</span><span id="blockedReqVal" class="mono">0</span></div>
     </div>
 
     <div class="card">
-      <h2>分流与学习统计 <button id="clearTempBtn" class="btn-sm">清空临时封锁</button></h2>
+      <h2>分流与学习统计 <button id="clearTempBtn" class="btn-sm">清空临时代理</button></h2>
       <div class="kv"><span>手工直连 / 手工代理</span><span id="userStatsVal" class="mono">0 / 0</span></div>
       <div class="kv"><span>自动学习直连 / 代理</span><span id="learnedStatsVal" class="mono">0 / 0</span></div>
-      <div class="kv"><span>当前临时封锁 (2m冷却)</span><span id="tempStatVal" class="mono">0</span></div>
+      <div class="kv"><span>当前临时代理 (2m冷却)</span><span id="tempStatVal" class="mono">0</span></div>
       <div class="kv"><span>统计域名总数</span><span id="totalStatVal" class="mono">0</span></div>
     </div>
 
@@ -240,7 +241,7 @@
       <div class="kv"><span>监听地址 / 协议</span><span id="dnsListenVal" class="mono">-</span></div>
       <div class="kv"><span>查询总数 / 缓存命中</span><span id="dnsCacheVal" class="mono">0 · 命中 0% (0 条)</span></div>
       <div class="kv"><span>直连 / 代理 / 默认组</span><span id="dnsRouteVal" class="mono">0 / 0 / 0</span></div>
-      <div class="kv"><span>拦截 / 失败查询</span><span id="dnsErrVal" class="mono">0 / 0</span></div>
+      <div class="kv"><span>屏蔽 / 失败查询</span><span id="dnsErrVal" class="mono">0 / 0</span></div>
     </div>
   </div>
 
@@ -254,7 +255,7 @@
 
   <div class="tabs">
     <button class="tab-btn active" data-tab="events">最近请求 <span id="evCount">(0)</span></button>
-    <button class="tab-btn" data-tab="temp">临时封锁 <span id="tempCount">(0)</span></button>
+    <button class="tab-btn" data-tab="temp">临时代理 <span id="tempCount">(0)</span></button>
     <button class="tab-btn" data-tab="rules">手动规则 <span id="rulesCount">(0)</span></button>
     <button class="tab-btn" data-tab="rulesets">规则集 <span id="ruleSetsCount">(0)</span></button>
     <button class="tab-btn" data-tab="faults">故障摘要 <span id="faultsCount">(0)</span></button>
@@ -272,7 +273,8 @@
           <option value="race-direct">竞速直连 (race-direct)</option>
           <option value="race-proxy">竞速代理 (race-proxy)</option>
           <option value="retry-proxy">重试代理 (retry-proxy)</option>
-          <option value="blocked">已拦截 (blocked)</option>
+          <option value="temp-proxy">临时代理 (temp-proxy)</option>
+          <option value="block">已屏蔽 (block)</option>
           <option value="failed">失败 (failed)</option>
         </select>
         <label class="chk"><input type="checkbox" id="useDomainScope"> 纠偏时作用于主域名</label>
@@ -325,8 +327,8 @@
         <div id="directRulesBox"></div>
       </div>
       <div>
-        <h3 style="margin:0 0 8px">强制代理 (<span id="blockedRuleFile" class="mono muted"></span>)</h3>
-        <div id="blockedRulesBox"></div>
+        <h3 style="margin:0 0 8px">强制代理 (<span id="proxyRuleFile" class="mono muted"></span>)</h3>
+        <div id="proxyRulesBox"></div>
       </div>
     </div>
   </div>
@@ -504,7 +506,8 @@
       'race-direct': '竞速直连',
       'race-proxy': '竞速代理',
       'retry-proxy': '重试代理',
-      'blocked': '已拦截',
+      'temp-proxy': '临时代理',
+      'block': '已屏蔽',
       'failed': '失败'
     };
     return m[act] || act;
@@ -522,7 +525,7 @@
   async function applyRule(site, action) {
     try {
       const res = await apiPost('/api/rule', { site, action });
-      const msgMap = { direct: '已设为强制直连', blocked: '已设为强制代理', reset: '已恢复自动学习' };
+      const msgMap = { direct: '已设为强制直连', proxy: '已设为强制代理', reset: '已恢复自动学习' };
       showToast((res.site || site) + ' ' + (msgMap[action] || '已更新'));
       await refreshAll();
     } catch (e) {
@@ -687,19 +690,19 @@
     }
 
     const sum = st.statsSummary || {};
-    $('userStatsVal').textContent = (sum.userDirect || 0) + ' / ' + (sum.userBlocked || 0);
-    $('learnedStatsVal').textContent = (sum.learnedDirect || 0) + ' / ' + (sum.learnedBlocked || 0);
-    $('tempStatVal').textContent = String((st.tempBlocked || []).length);
+    $('userStatsVal').textContent = (sum.userDirect || 0) + ' / ' + (sum.userProxy || 0);
+    $('learnedStatsVal').textContent = (sum.learnedDirect || 0) + ' / ' + (sum.learnedProxy || 0);
+    $('tempStatVal').textContent = String((st.tempProxy || []).length);
     $('totalStatVal').textContent = String(sum.totalHosts || 0);
 
-    const tb = st.tempBlocked || [];
-    $('tempCount').textContent = '(' + tb.length + ')';
+    const tp = st.tempProxy || [];
+    $('tempCount').textContent = '(' + tp.length + ')';
     const tbody = $('tempBody');
     tbody.innerHTML = '';
-    if (tb.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="4" class="empty">当前没有处于临时封锁冷却中的域名</td></tr>';
+    if (tp.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="4" class="empty">当前没有处于临时代理冷却中的域名</td></tr>';
     } else {
-      tb.forEach((item) => {
+      tp.forEach((item) => {
         const tr = document.createElement('tr');
         const c1 = document.createElement('td'); c1.className = 'mono'; c1.textContent = item.host;
         const c2 = document.createElement('td'); c2.className = 'mono muted'; c2.textContent = item.domain || '-';
@@ -708,13 +711,13 @@
         c4.style.whiteSpace = 'nowrap';
         c4.appendChild(makeBtn('解除冷却', '', async () => {
           try {
-            await apiPost('/api/clear-temp-blocked', { host: item.host });
-            showToast('已解除 ' + item.host + ' 临时封锁');
+            await apiPost('/api/clear-temp-proxy', { host: item.host });
+            showToast('已解除 ' + item.host + ' 临时代理');
             await refreshAll();
           } catch (e) { showToast(e.message, true); }
         }));
         c4.appendChild(document.createTextNode(' '));
-        c4.appendChild(makeBtn('永久代理', 'btn-blue', () => applyRule(item.host, 'blocked')));
+        c4.appendChild(makeBtn('永久代理', 'btn-blue', () => applyRule(item.host, 'proxy')));
         c4.appendChild(document.createTextNode(' '));
         c4.appendChild(makeBtn('永久直连', 'btn-green', () => applyRule(item.host, 'direct')));
         tr.append(c1, c2, c3, c4);
@@ -723,23 +726,23 @@
     }
 
     const ud = st.userDirect || [];
-    const ub = st.userBlocked || [];
-    $('rulesCount').textContent = '(' + (ud.length + ub.length) + ')';
+    const up = st.userProxy || [];
+    $('rulesCount').textContent = '(' + (ud.length + up.length) + ')';
     $('directRuleFile').textContent = (st.configFiles && st.configFiles.directFile) || '';
-    $('blockedRuleFile').textContent = (st.configFiles && st.configFiles.blockedFile) || '';
+    $('proxyRuleFile').textContent = (st.configFiles && st.configFiles.proxyFile) || '';
 
     renderRuleList($('directRulesBox'), ud, 'direct');
-    renderRuleList($('blockedRulesBox'), ub, 'blocked');
+    renderRuleList($('proxyRulesBox'), up, 'proxy');
 
     const rsets = st.ruleSets || [];
     $('ruleSetsCount').textContent = '(' + rsets.length + ')';
     const rsBody = $('ruleSetsBody');
     rsBody.innerHTML = '';
     if (rsets.length === 0) {
-      rsBody.innerHTML = '<tr><td colspan="8" class="empty">暂未在 rc 中配置 ruleSet</td></tr>';
+      rsBody.innerHTML = '<tr><td colspan="8" class="empty">暂未在配置中启用 ruleSet</td></tr>';
     } else {
-      const actBadge = { direct: 'act-direct', proxy: 'act-proxy', block: 'act-blocked' };
-      const actText = { direct: '直连 (direct)', proxy: '代理 (proxy)', block: '拦截 (block)' };
+      const actBadge = { direct: 'act-direct', proxy: 'act-proxy', block: 'act-block' };
+      const actText = { direct: '直连 (direct)', proxy: '代理 (proxy)', block: '屏蔽 (block)' };
       rsets.forEach((rs) => {
         const tr = document.createElement('tr');
         const tdName = document.createElement('td'); tdName.className = 'mono'; tdName.textContent = rs.name;
@@ -795,7 +798,7 @@
       s.textContent = site;
       const ops = document.createElement('span');
       if (currentKind === 'direct') {
-        ops.appendChild(makeBtn('改走代理', 'btn-blue', () => applyRule(site, 'blocked')));
+        ops.appendChild(makeBtn('改走代理', 'btn-blue', () => applyRule(site, 'proxy')));
       } else {
         ops.appendChild(makeBtn('改走直连', 'btn-green', () => applyRule(site, 'direct')));
       }
@@ -848,7 +851,7 @@
       const tdOps = document.createElement('td'); tdOps.style.whiteSpace = 'nowrap';
       tdOps.appendChild(makeBtn('直连', 'btn-green', () => applyRule(target, 'direct')));
       tdOps.appendChild(document.createTextNode(' '));
-      tdOps.appendChild(makeBtn('代理', 'btn-blue', () => applyRule(target, 'blocked')));
+      tdOps.appendChild(makeBtn('代理', 'btn-blue', () => applyRule(target, 'proxy')));
       tdOps.appendChild(document.createTextNode(' '));
       tdOps.appendChild(makeBtn('重置', '', () => applyRule(target, 'reset')));
 
@@ -913,9 +916,9 @@
 
     const actSpan = document.createElement('span');
     const actBadge = document.createElement('span');
-    const clsMap = { direct: 'act-direct', proxy: 'act-proxy', block: 'act-blocked' };
+    const clsMap = { direct: 'act-direct', proxy: 'act-proxy', block: 'act-block' };
     actBadge.className = 'pill ' + (clsMap[d.action] || 'pill-info');
-    actBadge.textContent = actionLabel(d.action === 'block' ? 'blocked' : d.action);
+    actBadge.textContent = actionLabel(d.action);
     const reasonText = document.createElement('span');
     reasonText.className = 'mono muted';
     reasonText.style.marginLeft = '8px';
@@ -1029,7 +1032,7 @@
     catch (e) { showToast(e.message, true); }
   });
   const clearAllTemp = async () => {
-    try { await apiPost('/api/clear-temp-blocked', {}); showToast('已清空所有临时封锁'); await refreshAll(); }
+    try { await apiPost('/api/clear-temp-proxy', {}); showToast('已清空所有临时代理'); await refreshAll(); }
     catch (e) { showToast(e.message, true); }
   };
   $('clearTempBtn').addEventListener('click', clearAllTemp);
@@ -1041,7 +1044,7 @@
     applyRule(val, act).then(() => { $('manualSite').value = ''; });
   };
   $('forceDirectBtn').addEventListener('click', () => manualAction('direct'));
-  $('forceProxyBtn').addEventListener('click', () => manualAction('blocked'));
+  $('forceProxyBtn').addEventListener('click', () => manualAction('proxy'));
   $('forceResetBtn').addEventListener('click', () => manualAction('reset'));
 
   function syncTimer() {

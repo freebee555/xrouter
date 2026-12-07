@@ -1,3 +1,8 @@
+1.3.0 (2026-12-07)
+- refactor(breaking): unify terminology across code, Web UI, API, and configs so `proxy` always means force/learned proxy and `block` always means ruleSet block/reject. Replaced `/api/clear-temp-blocked` with `/api/clear-temp-proxy`, `tempBlocked`/`userBlocked` with `tempProxy`/`userProxy`, and `action: "blocked"` with `"proxy"` (force-proxy) or `"block"` (reject).
+- refactor(breaking): rename default manual site override files from `direct`/`direct.txt` and `blocked`/`blocked.txt` to `direct.sites` and `proxy.sites`, and rename `storage.blockedFile` to `storage.proxyFile` (no backward compatibility).
+- refactor(breaking): remove all built-in hardcoded direct/proxy domain lists (`builtin_sites.rs`), private IP auto-direct bypasses, and local `.local`/private DNS shortcuts; all routing and DNS rules now strictly come from `config.json`, `direct.sites`, `proxy.sites`, and learned stats.
+
 1.2.2 (2026-12-07)
 - feat(dns): add per-server and default DNS IP query strategy (`ipv4_only`, `ipv6_only`, `prefer_ipv4`, `prefer_ipv6`, accepting space/hyphen/underscore aliases) across `dns.servers.*.strategy` and `dns.strategy`, plus bootstrap resolution and Web UI route diagnosis display.
 

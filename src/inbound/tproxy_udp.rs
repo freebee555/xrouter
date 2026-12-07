@@ -482,7 +482,7 @@ impl TProxyUdpFlow {
         if decision.mode == RouteMode::Block {
             self.mgr.state.health.inc_udp_drop();
             self.mgr.state.traffic.inc_blocked();
-            self.record_rate_limited_event(&dst_host, "blocked", &decision.reason, "");
+            self.record_rate_limited_event(&dst_host, "block", &decision.reason, "");
             return;
         }
 
@@ -572,7 +572,7 @@ impl TProxyUdpFlow {
         }
         self.mgr.state.traffic.add("direct", true, payload.len() as i64, 0);
         let reason = if fallback_from_proxy {
-            "blocked-fallback-direct"
+            "proxy-fallback-direct"
         } else if decision.reason.is_empty() {
             "direct"
         } else {
@@ -1256,7 +1256,7 @@ mod tests {
         let mut cfg = Config::default();
         cfg.stat_file.clear();
         cfg.direct_file.clear();
-        cfg.blocked_file.clear();
+        cfg.proxy_file.clear();
         cfg.fault_file.clear();
         cfg.udp_allowed_port.restrict = true;
         cfg.udp_allowed_port.ports.insert(443);
@@ -1293,7 +1293,7 @@ mod tests {
         let mut cfg = Config::default();
         cfg.stat_file.clear();
         cfg.direct_file.clear();
-        cfg.blocked_file.clear();
+        cfg.proxy_file.clear();
         cfg.fault_file.clear();
         let state = AppState::build(cfg).unwrap();
 

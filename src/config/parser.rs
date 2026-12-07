@@ -477,11 +477,11 @@ pub fn parse_config_file(rc_path: &str, cli_override: Option<&RunArgs>) -> Resul
             }
             "statFile" => cfg.stat_file = expand_tilde(val),
             "faultFile" => cfg.fault_file = expand_tilde(val),
-            "blockedFile" => {
+            "proxyFile" => {
                 let p = expand_tilde(val);
                 is_file_exists(&p)
-                    .map_err(|e| CowError::Config(format!("blocked file: {e}")))?;
-                cfg.blocked_file = p;
+                    .map_err(|e| CowError::Config(format!("proxy file: {e}")))?;
+                cfg.proxy_file = p;
             }
             "directFile" => {
                 let p = expand_tilde(val);

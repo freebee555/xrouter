@@ -862,7 +862,7 @@ impl SocksUdpSession {
                     if decision.mode == RouteMode::Block {
                         self.state.health.inc_udp_drop();
                         self.state.traffic.inc_blocked();
-                        self.record_rate_limited_event(&dst_host, dst_port, "blocked", &decision.reason, "");
+                        self.record_rate_limited_event(&dst_host, dst_port, "block", &decision.reason, "");
                         continue;
                     }
 
@@ -924,7 +924,7 @@ impl SocksUdpSession {
                     }
                     self.state.traffic.add("direct", true, payload_len as i64, 0);
                     let reason = if fallback_from_proxy {
-                        "blocked-fallback-direct"
+                        "proxy-fallback-direct"
                     } else if decision.reason.is_empty() {
                         "direct"
                     } else {

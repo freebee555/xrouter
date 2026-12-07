@@ -179,14 +179,11 @@ pub fn trim_last_dot(s: &str) -> &str {
 }
 
 /// Extracts second-level domain (or third-level for `.com.hk`, `.co.uk`, `.edu.cn`, etc.).
-/// Returns `""` for simple hostnames without dots and private/loopback IPs.
+/// Returns `""` only for dotless hostnames; returns the IP string for IP addresses.
 pub fn host_to_domain(host: &str) -> String {
-    let (is_ip, is_private) = host_is_ip(host);
-    if is_private {
-        return String::new();
-    }
+    let (is_ip, _) = host_is_ip(host);
     if is_ip {
-        return host.to_string();
+        return host.trim_start_matches('[').trim_end_matches(']').to_string();
     }
     let host = trim_last_dot(host);
     let Some(last_dot) = host.rfind('.') else {
@@ -309,10 +306,10 @@ mod tests {
             ("bbc.co.uk", "bbc.co.uk"),
             ("a.b.edu.cn", "b.edu.cn"),
             ("localhost", ""),
-            ("127.0.0.1", ""),
-            ("192.168.1.1", ""),
-            ("10.0.0.1", ""),
-            ("172.16.0.1", ""),
+            ("127.0.0.1", "127.0.0.1"),
+            ("192.168.1.1", "192.168.1.1"),
+            ("10.0.0.1", "10.0.0.1"),
+            ("172.16.0.1", "172.16.0.1"),
             ("8.8.8.8", "8.8.8.8"),
             ("example.com.", "example.com"),
         ];

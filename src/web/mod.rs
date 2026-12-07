@@ -25,7 +25,7 @@ use crate::observability::events::RouteEvent;
 use crate::observability::faults::FaultEntry;
 use crate::observability::health::RuntimeMetricsSnapshot;
 use crate::observability::traffic::TrafficSnapshot;
-use crate::route::sitestat::{StatsSummary, TempBlockedEntry};
+use crate::route::sitestat::{StatsSummary, TempProxyEntry};
 use crate::ruleset::RuleSetStatus;
 use crate::state::AppState;
 use crate::upstream::ParentStatus;
@@ -60,12 +60,12 @@ pub struct WebStatusResponse {
     #[serde(rename = "activeClients")]
     pub active_clients: i32,
     pub parents: Vec<ParentStatus>,
-    #[serde(rename = "tempBlocked")]
-    pub temp_blocked: Vec<TempBlockedEntry>,
+    #[serde(rename = "tempProxy")]
+    pub temp_proxy: Vec<TempProxyEntry>,
     #[serde(rename = "userDirect")]
     pub user_direct: Vec<String>,
-    #[serde(rename = "userBlocked")]
-    pub user_blocked: Vec<String>,
+    #[serde(rename = "userProxy")]
+    pub user_proxy: Vec<String>,
     #[serde(rename = "ruleSets")]
     pub rule_sets: Vec<RuleSetStatus>,
     #[serde(rename = "statsSummary")]
@@ -116,16 +116,16 @@ pub fn is_loopback_listen(addr: &str) -> bool {
 
 pub fn build_web_status(state: &AppState) -> WebStatusResponse {
     let listen_addrs: Vec<String> = state.config.listens.iter().map(|l| l.label()).collect();
-    let (user_direct, user_blocked) = state
+    let (user_direct, user_proxy) = state
         .site_stat
-        .get_user_rule_lists(&state.config.direct_file, &state.config.blocked_file);
+        .get_user_rule_lists(&state.config.direct_file, &state.config.proxy_file);
     let faults = state.faults.list("");
     let runtime = state.health.snapshot(faults.len());
 
     let mut config_files = HashMap::new();
     config_files.insert("rcFile", state.config.rc_file.clone());
     config_files.insert("directFile", state.config.direct_file.clone());
-    config_files.insert("blockedFile", state.config.blocked_file.clone());
+    config_files.insert("proxyFile", state.config.proxy_file.clone());
     config_files.insert("statFile", state.config.stat_file.clone());
     config_files.insert("faultFile", state.config.fault_file.clone());
 
@@ -142,9 +142,9 @@ pub fn build_web_status(state: &AppState) -> WebStatusResponse {
         estimate_fail_cnt: state.timeouts.fail_count(),
         active_clients: state.health.active_cli(),
         parents: state.parents.statuses(),
-        temp_blocked: state.site_stat.get_temp_blocked_list(),
+        temp_proxy: state.site_stat.get_temp_proxy_list(),
         user_direct,
-        user_blocked,
+        user_proxy,
         rule_sets: state.rules.statuses(),
         stats_summary: state.site_stat.get_stats_summary(),
         traffic: state.traffic.snapshot(),
@@ -471,7 +471,7 @@ async fn handle_set_rule(
         &req.site,
         &req.action,
         &state.config.direct_file,
-        &state.config.blocked_file,
+        &state.config.proxy_file,
     ) {
         Ok(site) => {
             state.pac.update_direct_list(&state.site_stat);
@@ -574,21 +574,21 @@ async fn handle_clear_events(State(state): State<Arc<AppState>>) -> Response {
 }
 
 #[derive(Deserialize, Default)]
-struct ClearTempBlockedReq {
+struct ClearTempProxyReq {
     #[serde(default)]
     host: String,
 }
 
-async fn handle_clear_temp_blocked(
+async fn handle_clear_temp_proxy(
     State(state): State<Arc<AppState>>,
     body: axum::body::Bytes,
 ) -> Response {
-    let req: ClearTempBlockedReq = if body.is_empty() {
-        ClearTempBlockedReq::default()
+    let req: ClearTempProxyReq = if body.is_empty() {
+        ClearTempProxyReq::default()
     } else {
         serde_json::from_slice(&body).unwrap_or_default()
     };
-    state.site_stat.clear_temp_blocked(req.host.trim());
+    state.site_stat.clear_temp_proxy(req.host.trim());
     state.pac.update_direct_list(&state.site_stat);
     json_with_no_store(StatusCode::OK, serde_json::json!({"ok": true}))
 }
@@ -809,7 +809,7 @@ pub fn build_web_router(state: Arc<AppState>) -> Router {
         .route("/api/rulesets/update", post(handle_rulesets_update))
         .route("/api/reset-network", post(handle_reset_network))
         .route("/api/clear-events", post(handle_clear_events))
-        .route("/api/clear-temp-blocked", post(handle_clear_temp_blocked))
+        .route("/api/clear-temp-proxy", post(handle_clear_temp_proxy))
         .route("/api/reset-traffic", post(handle_reset_traffic))
         .route("/api/faults", get(handle_faults))
         .route("/api/clear-faults", post(handle_clear_faults))
@@ -863,7 +863,7 @@ mod tests {
         let mut cfg = Config {
             stat_file: String::new(),
             direct_file: String::new(),
-            blocked_file: String::new(),
+            proxy_file: String::new(),
             fault_file: String::new(),
             web_auth: "admin:s3cr3t".to_string(),
             web_session_ttl: Duration::from_secs(7 * 86_400),

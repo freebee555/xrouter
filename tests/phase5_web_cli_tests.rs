@@ -71,15 +71,15 @@ async fn post_json(
 #[tokio::test]
 async fn test_web_auth_csrf_status_rule_diagnose_and_faults() {
     let dir = temp_dir("web");
-    let direct_file = dir.join("direct");
-    let blocked_file = dir.join("blocked");
+    let direct_file = dir.join("direct.sites");
+    let proxy_file = dir.join("proxy.sites");
     let fault_file = dir.join("faults.json");
 
     let cfg = Config {
         rc_file: dir.join("rc").to_string_lossy().into_owned(),
         stat_file: String::new(),
         direct_file: direct_file.to_string_lossy().into_owned(),
-        blocked_file: blocked_file.to_string_lossy().into_owned(),
+        proxy_file: proxy_file.to_string_lossy().into_owned(),
         fault_file: fault_file.to_string_lossy().into_owned(),
         web_auth: "admin:s3cr3t".to_string(),
         listens: vec![ListenConfig::Http {
@@ -101,8 +101,8 @@ async fn test_web_auth_csrf_status_rule_diagnose_and_faults() {
         upstream: "direct".to_string(),
         ..Default::default()
     });
-    let tb_url = parse_request_uri("blocked-temp.example.com:443").unwrap();
-    state.site_stat.temp_blocked(&tb_url, true);
+    let tb_url = parse_request_uri("temp-proxy.example.com:443").unwrap();
+    state.site_stat.mark_temp_proxy(&tb_url, true);
 
     let (addr, _srv) = start_test_web(Arc::clone(&state)).await;
     let base = format!("http://{addr}");
@@ -202,8 +202,9 @@ async fn test_web_auth_csrf_status_rule_diagnose_and_faults() {
     assert_eq!(status_json["listenAddrs"][0], "http://127.0.0.1:7777");
     assert!(status_json["statsSummary"].is_object());
     assert!(status_json["configFiles"]["directFile"].is_string());
+    assert!(status_json["configFiles"]["proxyFile"].is_string());
     assert_eq!(status_json["faults"].as_array().unwrap().len(), 1);
-    assert_eq!(status_json["tempBlocked"].as_array().unwrap().len(), 1);
+    assert_eq!(status_json["tempProxy"].as_array().unwrap().len(), 1);
 
     // 5. POST /api/rule persists direct rule and reflects in /api/diagnose
     let (code, _) = post_json(
@@ -233,12 +234,23 @@ async fn test_web_auth_csrf_status_rule_diagnose_and_faults() {
         &client,
         &format!("{base}/api/rule"),
         &auth_hdr,
+        serde_json::json!({"site": "example.org", "action": "proxy"}),
+    )
+    .await;
+    assert_eq!(code, 200);
+    let proxy_txt = std::fs::read_to_string(&proxy_file).unwrap();
+    assert!(proxy_txt.contains("example.org"));
+
+    let (code, _) = post_json(
+        &client,
+        &format!("{base}/api/rule"),
+        &auth_hdr,
         serde_json::json!({"site": "example.org", "action": "reset"}),
     )
     .await;
     assert_eq!(code, 200);
 
-    // 6. Faults, events, temp-blocked, traffic reset
+    // 6. Faults, events, temp-proxy, traffic reset
     let (code, faults_json) =
         get_json(&client, &format!("{base}/api/faults?category=dns"), &auth_hdr).await;
     assert_eq!(code, 200);
@@ -270,13 +282,13 @@ async fn test_web_auth_csrf_status_rule_diagnose_and_faults() {
 
     let (code, _) = post_json(
         &client,
-        &format!("{base}/api/clear-temp-blocked"),
+        &format!("{base}/api/clear-temp-proxy"),
         &auth_hdr,
-        serde_json::json!({"host": "blocked-temp.example.com"}),
+        serde_json::json!({"host": "temp-proxy.example.com"}),
     )
     .await;
     assert_eq!(code, 200);
-    assert!(state.site_stat.get_temp_blocked_list().is_empty());
+    assert!(state.site_stat.get_temp_proxy_list().is_empty());
 
     let (code, _) = post_json(
         &client,

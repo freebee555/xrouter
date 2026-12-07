@@ -18,8 +18,8 @@ fn watched_rule_paths(state: &AppState) -> Vec<String> {
     if !state.config.direct_file.is_empty() {
         paths.push(state.config.direct_file.clone());
     }
-    if !state.config.blocked_file.is_empty() {
-        paths.push(state.config.blocked_file.clone());
+    if !state.config.proxy_file.is_empty() {
+        paths.push(state.config.proxy_file.clone());
     }
     for rs in &state.config.rule_sets {
         if !rs.remote && !rs.source.is_empty() {
@@ -29,7 +29,7 @@ fn watched_rule_paths(state: &AppState) -> Vec<String> {
     paths
 }
 
-/// Polls direct/blocked and local ruleSet files every 5 seconds and hot-reloads on change.
+/// Polls direct.sites/proxy.sites and local ruleSet files every 5 seconds and hot-reloads on change.
 pub async fn watch_rule_files(state: Arc<AppState>, mut shutdown: watch::Receiver<bool>) {
     let paths = watched_rule_paths(&state);
     if paths.is_empty() {

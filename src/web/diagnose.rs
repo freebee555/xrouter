@@ -96,7 +96,7 @@ pub fn diagnose_route(
     let matched_sets = state.rules.match_all(&url.host, port_num, &net_lower);
 
     let (action_str, upstream_str) = match decision.mode {
-        RouteMode::Block => ("block".to_string(), "blocked".to_string()),
+        RouteMode::Block => ("block".to_string(), "block".to_string()),
         RouteMode::Direct => ("direct".to_string(), "direct".to_string()),
         RouteMode::ProxyOnly => {
             let upstream = if !decision.proxy_name.is_empty() {

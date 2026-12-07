@@ -125,7 +125,7 @@ fn unused_closed_port() -> u16 {
 #[tokio::test]
 async fn test_dns_routing_anti_leak_cache_and_dual_protocol() {
     let dir = temp_dir("e2e");
-    let direct_file = dir.join("direct");
+    let direct_file = dir.join("direct.sites");
     let block_rs_path = dir.join("block-rules.json");
     let cfg_path = dir.join("config.json");
 
@@ -464,7 +464,7 @@ async fn spawn_strategy_mock_udp_dns() -> (
 #[tokio::test]
 async fn test_dns_server_query_strategies() {
     let dir = temp_dir("strategy");
-    let direct_file = dir.join("direct");
+    let direct_file = dir.join("direct.sites");
     std::fs::write(&direct_file, "direct.example\n").unwrap();
 
     let (mock_addr, a_hits, aaaa_hits, h_mock) = spawn_strategy_mock_udp_dns().await;

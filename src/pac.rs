@@ -79,53 +79,27 @@ var topLevel = {{\n\
 \n\
 function hostIsIP(host) {{\n\
 \tif (host.indexOf(':') !== -1) {{\n\
-\t\tvar h = host.toLowerCase();\n\
-\t\tif (h.charAt(0) === '[' && h.charAt(h.length - 1) === ']') {{\n\
-\t\t\th = h.substring(1, h.length - 1);\n\
-\t\t}}\n\
-\t\tif (h === '::1' || h === '::' ||\n\
-\t\t\th.indexOf('fe80:') === 0 ||\n\
-\t\t\th.indexOf('fc') === 0 || h.indexOf('fd') === 0 ||\n\
-\t\t\th.indexOf('::ffff:') === 0) {{\n\
-\t\t\treturn [true, true];\n\
-\t\t}}\n\
-\t\treturn [true, false];\n\
+\t\treturn true;\n\
 \t}}\n\
 \tvar part = host.split('.');\n\
 \tif (part.length != 4) {{\n\
-\t\treturn [false, false];\n\
+\t\treturn false;\n\
 \t}}\n\
 \tvar n;\n\
 \tfor (var i = 3; i >= 0; i--) {{\n\
 \t\tif (part[i].length === 0 || part[i].length > 3) {{\n\
-\t\t\treturn [false, false];\n\
+\t\t\treturn false;\n\
 \t\t}}\n\
 \t\tn = Number(part[i]);\n\
 \t\tif (isNaN(n) || n < 0 || n > 255) {{\n\
-\t\t\treturn [false, false];\n\
+\t\t\treturn false;\n\
 \t\t}}\n\
 \t}}\n\
-\tif (part[0] == '127' || part[0] == '10' || (part[0] == '192' && part[1] == '168')) {{\n\
-\t\treturn [true, true];\n\
-\t}}\n\
-\tif (part[0] == '172') {{\n\
-\t\tn = Number(part[1]);\n\
-\t\tif (16 <= n && n <= 31) {{\n\
-\t\t\treturn [true, true];\n\
-\t\t}}\n\
-\t}}\n\
-\treturn [true, false];\n\
+\treturn true;\n\
 }}\n\
 \n\
 function host2Domain(host) {{\n\
-\tvar arr, isIP, isPrivate;\n\
-\tarr = hostIsIP(host);\n\
-\tisIP = arr[0];\n\
-\tisPrivate = arr[1];\n\
-\tif (isPrivate) {{\n\
-\t\treturn \"\";\n\
-\t}}\n\
-\tif (isIP) {{\n\
+\tif (hostIsIP(host)) {{\n\
 \t\treturn host;\n\
 \t}}\n\
 \n\
@@ -149,13 +123,6 @@ function host2Domain(host) {{\n\
 }}\n\
 \n\
 function FindProxyForURL(url, host) {{\n\
-\tif (url.substring(0,4) == \"ftp:\")\n\
-\t\treturn direct;\n\
-\tif (host.substring(0,7) == \"::ffff:\")\n\
-\t\treturn direct;\n\
-\tif (host.indexOf(\".local\", host.length - 6) !== -1) {{\n\
-\t\treturn direct;\n\
-\t}}\n\
 \tvar domain = host2Domain(host);\n\
 \tif (host.length == domain.length) {{\n\
 \t\treturn directAcc[host] ? direct : httpProxy;\n\

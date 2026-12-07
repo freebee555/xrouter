@@ -30,36 +30,8 @@ pub struct DnsRoutePlan {
     pub route_cache_key: String,
 }
 
-pub fn is_local_or_private_domain(qname: &str) -> bool {
-    let s = qname.trim().trim_end_matches('.').to_ascii_lowercase();
-    if s.is_empty() || !s.contains('.') {
-        return true;
-    }
-    if s == "localhost" {
-        return true;
-    }
-    const LOCAL_SUFFIXES: &[&str] = &[
-        ".localhost",
-        ".local",
-        ".lan",
-        ".home",
-        ".internal",
-        ".arpa",
-    ];
-    LOCAL_SUFFIXES.iter().any(|sfx| s.ends_with(sfx))
-}
-
 pub fn decide_dns_route(state: &AppState, qname: &str) -> DnsRoutePlan {
     let norm = qname.trim().trim_end_matches('.').to_ascii_lowercase();
-    if is_local_or_private_domain(&norm) {
-        return DnsRoutePlan {
-            group: DnsUpstreamGroup::Direct,
-            reason: "local-domain".into(),
-            rule_proxy_name: String::new(),
-            route_cache_key: "direct".into(),
-        };
-    }
-
     let url = Url {
         host_port: norm.clone(),
         host: norm.clone(),
@@ -201,12 +173,12 @@ mod tests {
     fn test_dns_router_strict_anti_leak() {
         let dir = std::env::temp_dir().join(format!("xrouter_dns_rt_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
-        let direct_f = dir.join("direct");
-        let blocked_f = dir.join("blocked");
+        let direct_f = dir.join("direct.sites");
+        let proxy_f = dir.join("proxy.sites");
         let ads_f = dir.join("ads.json");
         let google_f = dir.join("google.json");
-        std::fs::write(&direct_f, "cn-manual.com\n").unwrap();
-        std::fs::write(&blocked_f, "blocked-manual.com\n").unwrap();
+        std::fs::write(&direct_f, "cn-manual.com\nprinter.local\n").unwrap();
+        std::fs::write(&proxy_f, "proxy-manual.com\n").unwrap();
         std::fs::write(&ads_f, r#"{"version":2,"rules":[{"domain_suffix":["doubleclick.net"]}]}"#).unwrap();
         std::fs::write(&google_f, r#"{"version":2,"rules":[{"domain_suffix":["google.com"]}]}"#).unwrap();
 
@@ -214,7 +186,7 @@ mod tests {
             stat_file: String::new(),
             fault_file: String::new(),
             direct_file: direct_f.to_string_lossy().into_owned(),
-            blocked_file: blocked_f.to_string_lossy().into_owned(),
+            proxy_file: proxy_f.to_string_lossy().into_owned(),
             parents: vec![ParentProxyConfig {
                 name: String::new(),
                 order: 0,
@@ -259,7 +231,10 @@ mod tests {
         assert_eq!(decide_dns_route(&state, "ad.doubleclick.net").group, DnsUpstreamGroup::Block);
         assert_eq!(decide_dns_route(&state, "cn-manual.com").group, DnsUpstreamGroup::Direct);
         assert_eq!(decide_dns_route(&state, "printer.local").group, DnsUpstreamGroup::Direct);
-        assert_eq!(decide_dns_route(&state, "blocked-manual.com").group, DnsUpstreamGroup::Proxy);
+        assert_eq!(decide_dns_route(&state, "proxy-manual.com").group, DnsUpstreamGroup::Proxy);
+        // No built-in hardcoded proxy/direct domains (unlisted goes to Default)
+        assert_eq!(decide_dns_route(&state, "youtube.com").group, DnsUpstreamGroup::Default);
+        assert_eq!(decide_dns_route(&state, "bilibili.com").group, DnsUpstreamGroup::Default);
 
         let g_plan = decide_dns_route(&state, "www.google.com");
         assert_eq!(g_plan.group, DnsUpstreamGroup::Proxy);

@@ -37,7 +37,7 @@ async fn default_fetch_ruleset(state: &AppState, raw_url: &str) -> Result<Vec<u8
     let mut prefer_proxy = state.config.always_proxy;
     if !prefer_proxy {
         if let Some(ref u) = parsed_url {
-            if state.site_stat.get_visit_cnt(u, true).as_blocked() {
+            if state.site_stat.get_visit_cnt(u, true).as_proxy() {
                 prefer_proxy = true;
             }
         }
@@ -63,7 +63,7 @@ async fn default_fetch_ruleset(state: &AppState, raw_url: &str) -> Result<Vec<u8
         Ok(data) => Ok(data),
         Err(direct_err) => {
             if let Some(ref u) = parsed_url {
-                state.site_stat.temp_blocked(u, true);
+                state.site_stat.mark_temp_proxy(u, true);
             }
             match fetch_via_parent(state, raw_url, RULESET_DOWNLOAD_TIMEOUT).await {
                 Ok(data) => Ok(data),

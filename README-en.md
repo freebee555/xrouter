@@ -2,7 +2,7 @@
 
 xRouter is an intelligent HTTP / SOCKS5 / Mixed / TPROXY routing proxy server built in Rust. It automatically detects unreachable or disrupted direct connections and dynamically routes only affected traffic through upstream proxies, paired with custom rulesets and an embedded Web diagnostics dashboard.
 
-Current version: V1.2 (`1.2.2`)
+Current version: V1.3 (`1.3.0`)
 
 ## Features
 
@@ -146,18 +146,18 @@ The Web UI is embedded directly into the single `xrouter` binary with zero exter
 
 ## Manual direct/force-proxy lists
 
-Place `direct` and `blocked` files in the config directory (auto-reloaded every 5s and on Unix `SIGHUP`). On Windows, use `direct.txt` and `blocked.txt`.
+Place `direct.sites` and `proxy.sites` files in the config directory (auto-reloaded every 5s and on Unix `SIGHUP`).
 
-One domain per line:
+One domain or IP per line:
 
 - `example.com` matches `*.example.com`
 - `com.hk`, `edu.cn` are handled as registered second-level domains
-- `sub.example.com` matches exact subdomain
+- `sub.example.com` or exact IP matches exact entry
 
 ## How it works
 
 1. Client request arrives at xRouter
-2. xRouter checks manual overrides, custom rulesets, global policy, and learned statistics
+2. xRouter checks manual overrides (`direct.sites`/`proxy.sites`), custom rulesets in `config.json`, global policy, and learned statistics (zero hardcoded domain or IP lists in code)
 3. Known reachable directly → connect straight to the target
 4. Known unreachable directly → route through upstream parent proxy
 5. Unknown → probe direct first (or race via `raceDelay`), falling back to parent proxy on failure and recording temporary status

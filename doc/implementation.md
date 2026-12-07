@@ -12,7 +12,7 @@ xRouter runs on Tokio's multi-threaded async runtime (`core` worker threads):
 
 ## Adaptive Routing & Safe Retry
 
-- **Routing Priority**: Manual `direct` / `blocked` overrides > ordered `ruleSet` rules (sing-box JSON / SRS) > `alwaysProxy` > built-in local/regional direct domain lists > `SiteStat` learned history.
+- **Routing Priority**: Manual `direct.sites` / `proxy.sites` overrides > ordered `ruleSet` rules (sing-box JSON / SRS) > `alwaysProxy` > `SiteStat` learned history. All direct/proxy/block rules come from `config.json` and manual site files with no built-in domain or IP lists.
 - **Direct Disruption & Replay**: For idempotent HTTP methods (`GET`/`HEAD`/`OPTIONS`, or `POST`/`PUT` before response bytes start when safe) and TLS ClientHello tunnels (excluding 0-RTT early data), connection resets, timeouts, plaintext injection on TLS ports, or suspicious TLS alerts trigger fallback to the upstream parent proxy without requiring the client to refresh.
 - **Staggered Connection Racing (`raceDelay`)**: Unknown domains attempt direct connection first and start a parallel upstream dial if the direct attempt has not completed within `raceDelay`.
 

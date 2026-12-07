@@ -328,11 +328,11 @@ pub fn run_config_check(rc_path: &str) -> CheckReport {
         );
     }
 
-    match read_user_site_lists(&cfg.direct_file, &cfg.blocked_file) {
-        Ok(_) => report.add_ok("lists", "user direct/blocked list files readable"),
+    match read_user_site_lists(&cfg.direct_file, &cfg.proxy_file) {
+        Ok(_) => report.add_ok("lists", "user direct.sites/proxy.sites files readable"),
         Err(e) => report.add_error(
             "lists",
-            format!("failed reading direct/blocked list files: {e}"),
+            format!("failed reading direct.sites/proxy.sites files: {e}"),
         ),
     }
 

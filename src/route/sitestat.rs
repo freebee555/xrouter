@@ -11,16 +11,15 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::config::{Config, NEW_LINE};
 use crate::error::{CowError, Result};
-use crate::route::builtin_sites::{BLOCKED_DOMAIN_LIST, DIRECT_DOMAIN_LIST};
 use crate::url::{host_to_domain, is_file_exists, split_host_port, Url};
 
 pub const DIRECT_DELTA: i8 = 5;
-pub const BLOCKED_DELTA: i8 = 5;
+pub const PROXY_DELTA: i8 = 5;
 pub const MAX_CNT: i8 = 100;
 pub const USER_CNT: i8 = -1;
 
 pub const SITE_STALE_THRESHOLD: Duration = Duration::from_secs(10 * 24 * 3600);
-pub const TMP_BLOCKED_TIMEOUT: Duration = Duration::from_secs(2 * 60);
+pub const TMP_PROXY_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 pub const EMPTY_SITE_ENTRY_TTL: Duration = Duration::from_secs(10 * 60);
 pub const DEFAULT_MAX_DYNAMIC_SITE_STAT_ENTRIES: usize = 50_000;
 
@@ -68,17 +67,18 @@ impl<'de> Deserialize<'de> for StatDate {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VisitCntData {
     pub direct: i8,
-    pub block: i8,
+    #[serde(default)]
+    pub proxy: i8,
     pub recent: StatDate,
 }
 
 #[derive(Debug)]
 struct VisitCntInner {
     direct: i8,
-    blocked: i8,
+    proxy: i8,
     recent: StatDate,
     r_updated: bool,
-    blocked_on: Option<Instant>,
+    temp_proxy_on: Option<Instant>,
 }
 
 #[derive(Debug)]
@@ -87,26 +87,26 @@ pub struct VisitCnt {
 }
 
 impl VisitCnt {
-    pub fn new(direct: i8, blocked: i8) -> Arc<Self> {
+    pub fn new(direct: i8, proxy: i8) -> Arc<Self> {
         Arc::new(Self {
             inner: RwLock::new(VisitCntInner {
                 direct,
-                blocked,
+                proxy,
                 recent: StatDate::today(),
                 r_updated: true,
-                blocked_on: None,
+                temp_proxy_on: None,
             }),
         })
     }
 
-    pub fn with_date(direct: i8, blocked: i8, date: StatDate) -> Arc<Self> {
+    pub fn with_date(direct: i8, proxy: i8, date: StatDate) -> Arc<Self> {
         Arc::new(Self {
             inner: RwLock::new(VisitCntInner {
                 direct,
-                blocked,
+                proxy,
                 recent: date,
                 r_updated: true,
-                blocked_on: None,
+                temp_proxy_on: None,
             }),
         })
     }
@@ -115,10 +115,10 @@ impl VisitCnt {
         Arc::new(Self {
             inner: RwLock::new(VisitCntInner {
                 direct: d.direct,
-                blocked: d.block,
+                proxy: d.proxy,
                 recent: d.recent,
                 r_updated: false,
-                blocked_on: None,
+                temp_proxy_on: None,
             }),
         })
     }
@@ -127,14 +127,14 @@ impl VisitCnt {
         let g = self.inner.read();
         VisitCntData {
             direct: g.direct,
-            block: g.blocked,
+            proxy: g.proxy,
             recent: g.recent,
         }
     }
 
     pub fn user_specified(&self) -> bool {
         let g = self.inner.read();
-        g.blocked == USER_CNT || g.direct == USER_CNT
+        g.proxy == USER_CNT || g.direct == USER_CNT
     }
 
     pub fn is_stale(&self) -> bool {
@@ -143,19 +143,19 @@ impl VisitCnt {
 
     pub fn should_not_save(&self) -> bool {
         let g = self.inner.read();
-        g.blocked == USER_CNT
+        g.proxy == USER_CNT
             || g.direct == USER_CNT
             || g.recent.is_stale()
-            || (g.blocked == 0 && g.direct == 0)
+            || (g.proxy == 0 && g.direct == 0)
     }
 
     pub fn should_evict_from_mem(&self, now: Instant) -> bool {
         let g = self.inner.read();
-        if g.blocked == USER_CNT || g.direct == USER_CNT {
+        if g.proxy == USER_CNT || g.direct == USER_CNT {
             return false;
         }
-        if let Some(bo) = g.blocked_on {
-            if now.saturating_duration_since(bo) < TMP_BLOCKED_TIMEOUT {
+        if let Some(tp) = g.temp_proxy_on {
+            if now.saturating_duration_since(tp) < TMP_PROXY_TIMEOUT {
                 return false;
             }
         }
@@ -163,65 +163,65 @@ impl VisitCnt {
             return true;
         }
         // Note: empty entries older than emptySiteEntryTTL
-        g.blocked == 0 && g.direct == 0 && !g.r_updated
+        g.proxy == 0 && g.direct == 0 && !g.r_updated
     }
 
-    pub fn as_temp_blocked(&self) -> bool {
+    pub fn as_temp_proxy(&self) -> bool {
         let g = self.inner.read();
-        match g.blocked_on {
-            Some(bo) => bo.elapsed() < TMP_BLOCKED_TIMEOUT,
+        match g.temp_proxy_on {
+            Some(tp) => tp.elapsed() < TMP_PROXY_TIMEOUT,
             None => false,
         }
     }
 
     pub fn as_direct(&self) -> bool {
         let g = self.inner.read();
-        g.blocked == 0 || (g.direct - g.blocked >= DIRECT_DELTA) || g.direct == USER_CNT
+        g.proxy == 0 || (g.direct - g.proxy >= DIRECT_DELTA) || g.direct == USER_CNT
     }
 
     pub fn is_confirmed_direct(&self) -> bool {
         let g = self.inner.read();
-        g.direct == USER_CNT || (g.blocked == 0 && g.direct >= DIRECT_DELTA)
+        g.direct == USER_CNT || (g.proxy == 0 && g.direct >= DIRECT_DELTA)
     }
 
-    pub fn as_blocked(&self) -> bool {
+    pub fn as_proxy(&self) -> bool {
         let g = self.inner.read();
-        if g.blocked == USER_CNT {
+        if g.proxy == USER_CNT {
             return true;
         }
-        if let Some(bo) = g.blocked_on {
-            if bo.elapsed() < TMP_BLOCKED_TIMEOUT {
+        if let Some(tp) = g.temp_proxy_on {
+            if tp.elapsed() < TMP_PROXY_TIMEOUT {
                 return true;
             }
         }
-        let delta = g.blocked.saturating_sub(g.direct);
-        delta >= BLOCKED_DELTA && rand::thread_rng().gen_range(0..delta) != 0
+        let delta = g.proxy.saturating_sub(g.direct);
+        delta >= PROXY_DELTA && rand::thread_rng().gen_range(0..delta) != 0
     }
 
     pub fn always_direct(&self) -> bool {
         self.inner.read().direct == USER_CNT
     }
 
-    pub fn always_blocked(&self) -> bool {
-        self.inner.read().blocked == USER_CNT
+    pub fn always_proxy(&self) -> bool {
+        self.inner.read().proxy == USER_CNT
     }
 
-    pub fn once_blocked(&self) -> bool {
+    pub fn once_proxy(&self) -> bool {
         let g = self.inner.read();
-        if g.blocked > 0 || g.blocked == USER_CNT {
+        if g.proxy > 0 || g.proxy == USER_CNT {
             return true;
         }
-        g.blocked_on
-            .map(|bo| bo.elapsed() < TMP_BLOCKED_TIMEOUT)
+        g.temp_proxy_on
+            .map(|tp| tp.elapsed() < TMP_PROXY_TIMEOUT)
             .unwrap_or(false)
     }
 
-    pub fn temp_blocked(&self) {
-        self.inner.write().blocked_on = Some(Instant::now());
+    pub fn mark_temp_proxy(&self) {
+        self.inner.write().temp_proxy_on = Some(Instant::now());
     }
 
-    pub fn clear_temp_blocked(&self) {
-        self.inner.write().blocked_on = None;
+    pub fn clear_temp_proxy(&self) {
+        self.inner.write().temp_proxy_on = None;
     }
 
     pub fn direct_visit(&self, network_bad: bool) {
@@ -229,7 +229,7 @@ impl VisitCnt {
             return;
         }
         let mut g = self.inner.write();
-        if g.blocked == USER_CNT || g.direct == USER_CNT {
+        if g.proxy == USER_CNT || g.direct == USER_CNT {
             return;
         }
         if g.direct < MAX_CNT {
@@ -239,19 +239,19 @@ impl VisitCnt {
             g.r_updated = true;
             g.recent = StatDate::today();
         }
-        g.blocked = 0;
+        g.proxy = 0;
     }
 
-    pub fn blocked_visit(&self, network_bad: bool) {
+    pub fn proxy_visit(&self, network_bad: bool) {
         if network_bad {
             return;
         }
         let mut g = self.inner.write();
-        if g.blocked == USER_CNT || g.direct == USER_CNT {
+        if g.proxy == USER_CNT || g.direct == USER_CNT {
             return;
         }
-        if g.blocked < MAX_CNT {
-            g.blocked = g.blocked.saturating_add(1).min(MAX_CNT);
+        if g.proxy < MAX_CNT {
+            g.proxy = g.proxy.saturating_add(1).min(MAX_CNT);
         }
         if !g.r_updated {
             g.r_updated = true;
@@ -262,7 +262,7 @@ impl VisitCnt {
 
     pub fn counts(&self) -> (i8, i8, Option<Instant>) {
         let g = self.inner.read();
-        (g.direct, g.blocked, g.blocked_on)
+        (g.direct, g.proxy, g.temp_proxy_on)
     }
 
     pub fn set_direct_for_test(&self, val: i8) {
@@ -277,7 +277,7 @@ pub struct SiteStatFile {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TempBlockedEntry {
+pub struct TempProxyEntry {
     pub host: String,
     pub domain: String,
     #[serde(rename = "remainingSec")]
@@ -290,20 +290,20 @@ pub struct StatsSummary {
     pub total_hosts: usize,
     #[serde(rename = "userDirect")]
     pub user_direct: usize,
-    #[serde(rename = "userBlocked")]
-    pub user_blocked: usize,
+    #[serde(rename = "userProxy")]
+    pub user_proxy: usize,
     #[serde(rename = "learnedDirect")]
     pub learned_direct: usize,
-    #[serde(rename = "learnedBlocked")]
-    pub learned_blocked: usize,
-    #[serde(rename = "tempBlocked")]
-    pub temp_blocked: usize,
+    #[serde(rename = "learnedProxy")]
+    pub learned_proxy: usize,
+    #[serde(rename = "tempProxy")]
+    pub temp_proxy: usize,
 }
 
 pub struct SiteStat {
     update: Mutex<StatDate>,
     vcnt: RwLock<HashMap<String, Arc<VisitCnt>>>,
-    has_blocked_host: RwLock<HashSet<String>>,
+    has_proxy_host: RwLock<HashSet<String>>,
     always_direct_vc: Arc<VisitCnt>,
     store_lock: Mutex<()>,
     rule_file_mu: Mutex<()>,
@@ -322,7 +322,7 @@ impl SiteStat {
         Self {
             update: Mutex::new(StatDate::default()),
             vcnt: RwLock::new(HashMap::new()),
-            has_blocked_host: RwLock::new(HashSet::new()),
+            has_proxy_host: RwLock::new(HashSet::new()),
             always_direct_vc: VisitCnt::new(USER_CNT, 0),
             store_lock: Mutex::new(()),
             rule_file_mu: Mutex::new(()),
@@ -354,13 +354,13 @@ impl SiteStat {
     }
 
     pub fn get_visit_cnt(&self, url: &Url, has_parent: bool) -> Arc<VisitCnt> {
-        if !has_parent || url.domain.is_empty() {
+        if !has_parent || url.host.is_empty() {
             return Arc::clone(&self.always_direct_vc);
         }
         if let Some(vc) = self.get(&url.host) {
             return vc;
         }
-        if url.domain.len() != url.host.len() {
+        if !url.domain.is_empty() && url.domain.len() != url.host.len() {
             if let Some(dm) = self.get(&url.domain) {
                 if dm.user_specified() {
                     return dm;
@@ -374,13 +374,13 @@ impl SiteStat {
         let Some(url) = url else {
             return Arc::clone(&self.always_direct_vc);
         };
-        if !has_parent || url.domain.is_empty() {
+        if !has_parent || url.host.is_empty() {
             return Arc::clone(&self.always_direct_vc);
         }
         if let Some(vc) = self.get(&url.host) {
             return vc;
         }
-        if url.domain.len() != url.host.len() {
+        if !url.domain.is_empty() && url.domain.len() != url.host.len() {
             if let Some(dm) = self.get(&url.domain) {
                 if dm.user_specified() {
                     return dm;
@@ -390,16 +390,16 @@ impl SiteStat {
         VisitCnt::new(0, 0)
     }
 
-    pub fn temp_blocked(&self, url: &Url, has_parent: bool) {
+    pub fn mark_temp_proxy(&self, url: &Url, has_parent: bool) {
         let vc = self.get(&url.host).unwrap_or_else(|| self.get_visit_cnt(url, has_parent));
         if vc.always_direct() {
             return;
         }
-        vc.temp_blocked();
+        vc.mark_temp_proxy();
         if !url.domain.is_empty() {
-            let need_insert = !self.has_blocked_host.read().contains(&url.domain);
+            let need_insert = !self.has_proxy_host.read().contains(&url.domain);
             if need_insert {
-                self.has_blocked_host.write().insert(url.domain.clone());
+                self.has_proxy_host.write().insert(url.domain.clone());
             }
         }
     }
@@ -409,51 +409,45 @@ impl SiteStat {
             if !has_parent {
                 return "no-parent (always-direct)".to_string();
             }
-            return "local/direct (always-direct)".to_string();
+            return "always-direct".to_string();
         }
-        let (d, b, blocked_on) = vc.counts();
+        let (d, p, temp_proxy_on) = vc.counts();
         if d == USER_CNT {
             return "user-direct".to_string();
         }
-        if b == USER_CNT {
-            return "user-blocked".to_string();
+        if p == USER_CNT {
+            return "user-proxy".to_string();
         }
-        if let Some(bo) = blocked_on {
-            let elapsed = bo.elapsed();
-            if elapsed < TMP_BLOCKED_TIMEOUT {
-                let rem = TMP_BLOCKED_TIMEOUT - elapsed;
-                return format!("temp-blocked ({}s remaining)", rem.as_secs() + 1);
+        if let Some(tp) = temp_proxy_on {
+            let elapsed = tp.elapsed();
+            if elapsed < TMP_PROXY_TIMEOUT {
+                let rem = TMP_PROXY_TIMEOUT - elapsed;
+                return format!("temp-proxy ({}s remaining)", rem.as_secs() + 1);
             }
         }
-        if d == 0 && b == 0 {
+        if d == 0 && p == 0 {
             return "unknown (no history)".to_string();
         }
-        if d >= b {
-            format!("learned-direct (direct={d}, blocked={b})")
+        if d >= p {
+            format!("learned-direct (direct={d}, proxy={p})")
         } else {
-            format!("learned-blocked (direct={d}, blocked={b})")
+            format!("learned-proxy (direct={d}, proxy={p})")
         }
     }
 
-    fn load_list_into(map: &mut HashMap<String, Arc<VisitCnt>>, list: &[&str], direct: i8, blocked: i8) {
+    fn load_vec_into(map: &mut HashMap<String, Arc<VisitCnt>>, list: &[String], direct: i8, proxy: i8) {
         for d in list {
-            map.insert((*d).to_string(), VisitCnt::with_date(direct, blocked, StatDate::default()));
+            map.insert(d.clone(), VisitCnt::with_date(direct, proxy, StatDate::default()));
         }
     }
 
-    fn load_vec_into(map: &mut HashMap<String, Arc<VisitCnt>>, list: &[String], direct: i8, blocked: i8) {
-        for d in list {
-            map.insert(d.clone(), VisitCnt::with_date(direct, blocked, StatDate::default()));
-        }
-    }
-
-    fn rebuild_has_blocked_host(&self) {
+    fn rebuild_has_proxy_host(&self) {
         let map = self.vcnt.read();
-        let mut hbh = self.has_blocked_host.write();
-        hbh.clear();
+        let mut hph = self.has_proxy_host.write();
+        hph.clear();
         for (host, vc) in map.iter() {
-            if vc.once_blocked() {
-                hbh.insert(host_to_domain(host));
+            if vc.once_proxy() {
+                hph.insert(host_to_domain(host));
             }
         }
     }
@@ -488,7 +482,7 @@ impl SiteStat {
         }
     }
 
-    pub fn load(&self, stat_file: &str, direct_file: &str, blocked_file: &str) -> Result<()> {
+    pub fn load(&self, stat_file: &str, direct_file: &str, proxy_file: &str) -> Result<()> {
         let mut load_err: Option<CowError> = None;
         if !stat_file.is_empty() {
             match is_file_exists(stat_file) {
@@ -515,17 +509,15 @@ impl SiteStat {
 
         {
             let mut map = self.vcnt.write();
-            Self::load_list_into(&mut map, BLOCKED_DOMAIN_LIST, 0, USER_CNT);
-            Self::load_list_into(&mut map, DIRECT_DOMAIN_LIST, USER_CNT, 0);
             if let Ok(lst) = load_site_list(direct_file) {
                 Self::load_vec_into(&mut map, &lst, USER_CNT, 0);
             }
-            if let Ok(lst) = load_site_list(blocked_file) {
+            if let Ok(lst) = load_site_list(proxy_file) {
                 Self::load_vec_into(&mut map, &lst, 0, USER_CNT);
             }
         }
         self.filter_sites();
-        self.rebuild_has_blocked_host();
+        self.rebuild_has_proxy_host();
 
         if let Some(e) = load_err {
             return Err(e);
@@ -535,14 +527,14 @@ impl SiteStat {
 
     pub fn load_with_backup(&self, cfg: &Config) {
         if self
-            .load(&cfg.stat_file, &cfg.direct_file, &cfg.blocked_file)
+            .load(&cfg.stat_file, &cfg.direct_file, &cfg.proxy_file)
             .is_err()
         {
             self.vcnt.write().clear();
             let bak = format!("{}.bak", cfg.stat_file);
-            if self.load(&bak, &cfg.direct_file, &cfg.blocked_file).is_err() {
+            if self.load(&bak, &cfg.direct_file, &cfg.proxy_file).is_err() {
                 self.vcnt.write().clear();
-                let _ = self.load("", &cfg.direct_file, &cfg.blocked_file);
+                let _ = self.load("", &cfg.direct_file, &cfg.proxy_file);
             }
         }
     }
@@ -609,7 +601,7 @@ impl SiteStat {
                     to_evict.push(site.clone());
                     continue;
                 }
-                if !vc.user_specified() && !vc.as_temp_blocked() {
+                if !vc.user_specified() && !vc.as_temp_proxy() {
                     dynamic.push((site.clone(), vc.snapshot().recent.0));
                 }
             }
@@ -628,16 +620,16 @@ impl SiteStat {
             }
         }
         if removed {
-            self.rebuild_has_blocked_host();
+            self.rebuild_has_proxy_host();
         }
     }
 
     pub fn get_direct_list(&self) -> Vec<String> {
         let map = self.vcnt.read();
-        let hbh = self.has_blocked_host.read();
+        let hph = self.has_proxy_host.read();
         let mut lst = Vec::new();
         for (site, vc) in map.iter() {
-            if hbh.contains(&host_to_domain(site)) {
+            if hph.contains(&host_to_domain(site)) {
                 continue;
             }
             if vc.as_direct() {
@@ -647,31 +639,29 @@ impl SiteStat {
         lst
     }
 
-    pub fn reload_user_lists(&self, direct_file: &str, blocked_file: &str) -> Result<()> {
-        let (direct_list, blocked_list) = read_user_site_lists(direct_file, blocked_file)?;
+    pub fn reload_user_lists(&self, direct_file: &str, proxy_file: &str) -> Result<()> {
+        let (direct_list, proxy_list) = read_user_site_lists(direct_file, proxy_file)?;
         {
             let mut map = self.vcnt.write();
             map.retain(|_, vc| !vc.user_specified());
-            Self::load_list_into(&mut map, BLOCKED_DOMAIN_LIST, 0, USER_CNT);
-            Self::load_list_into(&mut map, DIRECT_DOMAIN_LIST, USER_CNT, 0);
             Self::load_vec_into(&mut map, &direct_list, USER_CNT, 0);
-            Self::load_vec_into(&mut map, &blocked_list, 0, USER_CNT);
+            Self::load_vec_into(&mut map, &proxy_list, 0, USER_CNT);
         }
         self.filter_sites();
-        self.rebuild_has_blocked_host();
+        self.rebuild_has_proxy_host();
         Ok(())
     }
 
-    pub fn get_temp_blocked_list(&self) -> Vec<TempBlockedEntry> {
+    pub fn get_temp_proxy_list(&self) -> Vec<TempProxyEntry> {
         let map = self.vcnt.read();
         let mut res = Vec::new();
         for (host, vc) in map.iter() {
-            let (_, _, bo) = vc.counts();
-            if let Some(bo) = bo {
-                let elapsed = bo.elapsed();
-                if elapsed < TMP_BLOCKED_TIMEOUT {
-                    let rem = TMP_BLOCKED_TIMEOUT - elapsed;
-                    res.push(TempBlockedEntry {
+            let (_, _, tp_on) = vc.counts();
+            if let Some(tp) = tp_on {
+                let elapsed = tp.elapsed();
+                if elapsed < TMP_PROXY_TIMEOUT {
+                    let rem = TMP_PROXY_TIMEOUT - elapsed;
+                    res.push(TempProxyEntry {
                         host: host.clone(),
                         domain: host_to_domain(host),
                         remaining_sec: (rem.as_secs() as i64) + 1,
@@ -683,20 +673,20 @@ impl SiteStat {
         res
     }
 
-    pub fn clear_temp_blocked(&self, host: &str) {
+    pub fn clear_temp_proxy(&self, host: &str) {
         {
             let map = self.vcnt.read();
             if !host.is_empty() {
                 if let Some(vc) = map.get(host) {
-                    vc.clear_temp_blocked();
+                    vc.clear_temp_proxy();
                 }
             } else {
                 for vc in map.values() {
-                    vc.clear_temp_blocked();
+                    vc.clear_temp_proxy();
                 }
             }
         }
-        self.rebuild_has_blocked_host();
+        self.rebuild_has_proxy_host();
     }
 
     pub fn get_stats_summary(&self) -> StatsSummary {
@@ -706,19 +696,19 @@ impl SiteStat {
             ..Default::default()
         };
         for vc in map.values() {
-            let (d, b, bo) = vc.counts();
+            let (d, p, tp_on) = vc.counts();
             if d == USER_CNT {
                 s.user_direct += 1;
-            } else if b == USER_CNT {
-                s.user_blocked += 1;
-            } else if d > b {
+            } else if p == USER_CNT {
+                s.user_proxy += 1;
+            } else if d > p {
                 s.learned_direct += 1;
-            } else if b > 0 {
-                s.learned_blocked += 1;
+            } else if p > 0 {
+                s.learned_proxy += 1;
             }
-            if let Some(bo) = bo {
-                if bo.elapsed() < TMP_BLOCKED_TIMEOUT {
-                    s.temp_blocked += 1;
+            if let Some(tp) = tp_on {
+                if tp.elapsed() < TMP_PROXY_TIMEOUT {
+                    s.temp_proxy += 1;
                 }
             }
         }
@@ -730,11 +720,11 @@ impl SiteStat {
         raw_site: &str,
         action: &str,
         direct_file: &str,
-        blocked_file: &str,
+        proxy_file: &str,
     ) -> Result<String> {
         let site = normalize_rule_site(raw_site)?;
         match action {
-            "direct" | "blocked" | "reset" => {}
+            "direct" | "proxy" | "reset" => {}
             _ => return Err(CowError::Message(format!("invalid rule action {action:?}"))),
         }
 
@@ -751,7 +741,7 @@ impl SiteStat {
         };
 
         update_rule_file(direct_file, &site, action == "direct")?;
-        if let Err(e) = update_rule_file(blocked_file, &site, action == "blocked") {
+        if let Err(e) = update_rule_file(proxy_file, &site, action == "proxy") {
             if !direct_file.is_empty() {
                 if direct_existed {
                     if let Some(orig) = direct_orig {
@@ -767,15 +757,15 @@ impl SiteStat {
         if action == "reset" {
             self.vcnt.write().remove(&site);
         }
-        self.reload_user_lists(direct_file, blocked_file)?;
+        self.reload_user_lists(direct_file, proxy_file)?;
         Ok(site)
     }
 
-    pub fn get_user_rule_lists(&self, direct_file: &str, blocked_file: &str) -> (Vec<String>, Vec<String>) {
+    pub fn get_user_rule_lists(&self, direct_file: &str, proxy_file: &str) -> (Vec<String>, Vec<String>) {
         let _guard = self.rule_file_mu.lock();
         let d = load_site_list(direct_file).unwrap_or_default();
-        let b = load_site_list(blocked_file).unwrap_or_default();
-        (d, b)
+        let p = load_site_list(proxy_file).unwrap_or_default();
+        (d, p)
     }
 }
 
@@ -798,19 +788,19 @@ pub fn load_site_list(fpath: &str) -> std::io::Result<Vec<String>> {
 
 pub fn read_user_site_lists(
     direct_file: &str,
-    blocked_file: &str,
+    proxy_file: &str,
 ) -> Result<(Vec<String>, Vec<String>)> {
     let direct = match load_site_list(direct_file) {
         Ok(v) => v,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(CowError::Io(e)),
     };
-    let blocked = match load_site_list(blocked_file) {
+    let proxy = match load_site_list(proxy_file) {
         Ok(v) => v,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(CowError::Io(e)),
     };
-    Ok((direct, blocked))
+    Ok((direct, proxy))
 }
 
 pub fn normalize_rule_site(raw: &str) -> Result<String> {
@@ -939,12 +929,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("cow_ss_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let stat_file = dir.join("stat");
-        let direct_file = dir.join("direct");
-        let blocked_file = dir.join("blocked");
+        let direct_file = dir.join("direct.sites");
+        let proxy_file = dir.join("proxy.sites");
 
         let ss = SiteStat::new();
         ss.load("", "", "").unwrap();
-        assert!(!ss.get_direct_list().is_empty());
+        assert!(ss.get_direct_list().is_empty());
 
         let u1 = parse_request_uri("www.foobar.com").unwrap();
         let vc1 = ss.get_visit_cnt(&u1, true);
@@ -952,26 +942,41 @@ mod tests {
         vc1.direct_visit(false);
         vc1.direct_visit(false);
 
-        let bu1 = parse_request_uri("blocked.com").unwrap();
-        ss.get_visit_cnt(&bu1, true).blocked_visit(false);
+        let pu1 = parse_request_uri("proxy-learned.com").unwrap();
+        ss.get_visit_cnt(&pu1, true).proxy_visit(false);
 
         ss.store(stat_file.to_str().unwrap()).unwrap();
 
         let ld = SiteStat::new();
         ld.load(stat_file.to_str().unwrap(), "", "").unwrap();
         assert_eq!(ld.get("www.foobar.com").unwrap().counts().0, 3);
-        assert!(ld.get("blocked.com").is_some());
+        assert!(ld.get("proxy-learned.com").is_some());
 
+        // No built-in hardcoded domains or private IPs anymore
         let ap = parse_request_uri("apple.com").unwrap();
-        assert!(ld.get_visit_cnt(&ap, true).always_direct());
+        assert!(!ld.get_visit_cnt(&ap, true).always_direct());
+        let yt = parse_request_uri("youtube.com").unwrap();
+        assert!(!ld.get_visit_cnt(&yt, true).always_proxy());
+        let lan = parse_request_uri("192.168.1.1").unwrap();
+        assert!(!ld.get_visit_cnt(&lan, true).always_direct());
 
-        // SetSiteRule direct -> blocked -> reset
+        // Legacy "blocked" action must be rejected
+        assert!(ld
+            .set_site_rule(
+                "example.com",
+                "blocked",
+                direct_file.to_str().unwrap(),
+                proxy_file.to_str().unwrap(),
+            )
+            .is_err());
+
+        // SetSiteRule direct -> proxy -> reset
         let site = ld
             .set_site_rule(
                 "https://Example.COM/foo",
                 "direct",
                 direct_file.to_str().unwrap(),
-                blocked_file.to_str().unwrap(),
+                proxy_file.to_str().unwrap(),
             )
             .unwrap();
         assert_eq!(site, "example.com");
@@ -979,18 +984,18 @@ mod tests {
 
         ld.set_site_rule(
             "example.com",
-            "blocked",
+            "proxy",
             direct_file.to_str().unwrap(),
-            blocked_file.to_str().unwrap(),
+            proxy_file.to_str().unwrap(),
         )
         .unwrap();
-        assert!(ld.get("example.com").unwrap().always_blocked());
+        assert!(ld.get("example.com").unwrap().always_proxy());
 
         ld.set_site_rule(
             "example.com",
             "reset",
             direct_file.to_str().unwrap(),
-            blocked_file.to_str().unwrap(),
+            proxy_file.to_str().unwrap(),
         )
         .unwrap();
         assert!(ld.get("example.com").is_none());
