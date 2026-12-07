@@ -218,7 +218,7 @@ impl DnsService {
     ) -> std::result::Result<Vec<u8>, String> {
         match self.inflight.acquire(cache_key) {
             SingleflightRole::Leader(guard) => {
-                let res = match query_upstream_group(state, &self.tls, plan, &q.qname, raw_query)
+                let res = match query_upstream_group(state, &self.tls, plan, q, raw_query)
                     .await
                 {
                     Ok(wire) => {
@@ -235,7 +235,7 @@ impl DnsService {
             SingleflightRole::Follower(mut rx) => match rx.recv().await {
                 Ok(res) => res,
                 Err(_) => {
-                    query_upstream_group(state, &self.tls, plan, &q.qname, raw_query)
+                    query_upstream_group(state, &self.tls, plan, q, raw_query)
                         .await
                         .map_err(|e| e.to_string())
                 }

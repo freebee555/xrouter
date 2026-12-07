@@ -82,16 +82,18 @@
     "timeout": "3s",
     "blockResponse": "nxdomain",
     "bootstrap": "223.5.5.5:53",
+    // 可选：全局默认查询策略（ipv4_only / ipv6_only / prefer_ipv4 / prefer_ipv6），各上游可单独覆盖
+    // "strategy": "prefer_ipv4",
     "servers": {
       "direct": [
-        { "address": "https://dns.alidns.com/dns-query", "detour": "direct" }
+        { "address": "https://dns.alidns.com/dns-query", "detour": "direct", "strategy": "prefer_ipv4" }
       ],
       "proxy": [
-        { "address": "https://dns.google/dns-query", "detour": "proxy" },
-        { "address": "tls://1.1.1.1:853", "sni": "cloudflare-dns.com", "detour": "proxy" }
+        { "address": "https://dns.google/dns-query", "detour": "proxy", "strategy": "ipv4_only" },
+        { "address": "tls://1.1.1.1:853", "sni": "cloudflare-dns.com", "detour": "proxy", "strategy": "ipv4_only" }
       ],
       "default": [
-        { "address": "https://dns.alidns.com/dns-query", "detour": "direct" }
+        { "address": "https://dns.alidns.com/dns-query", "detour": "direct", "strategy": "prefer_ipv4" }
       ]
     },
     "cache": {

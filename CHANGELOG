@@ -1,3 +1,6 @@
+1.2.2 (2026-12-07)
+- feat(dns): add per-server and default DNS IP query strategy (`ipv4_only`, `ipv6_only`, `prefer_ipv4`, `prefer_ipv6`, accepting space/hyphen/underscore aliases) across `dns.servers.*.strategy` and `dns.strategy`, plus bootstrap resolution and Web UI route diagnosis display.
+
 1.2.1 (2026-12-06)
 - fix(ruleset): replace `reqwest` in `src/ruleset/fetcher.rs` with built-in HTTP/HTTPS fetcher using `ParentManager::connect` + `connect_tcp_with_mark` + `tokio-rustls`. Ensures SOCKS5 parent proxies receive raw domain names (`ATYP=0x03`, `socks5h` remote resolution) instead of locally poisoned DNS results, applies `tproxyMark` (`SO_MARK`) to avoid Linux TPROXY `output` chain self-loops, fails over across all default parent proxies, and surfaces underlying TCP/TLS/HTTP failure causes.
 

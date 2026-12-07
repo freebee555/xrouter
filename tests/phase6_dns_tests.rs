@@ -372,3 +372,252 @@ async fn test_dns_routing_anti_leak_cache_and_dual_protocol() {
     h_default.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn build_aaaa_response(req: &[u8], ip: [u8; 16], ttl: u32) -> Vec<u8> {
+    let q = parse_dns_question(req).expect("valid dns query");
+    let mut out = Vec::with_capacity(q.question_end + 28);
+    out.extend_from_slice(&req[0..2]);
+    out.extend_from_slice(&[0x81, 0x80]);
+    out.extend_from_slice(&[0x00, 0x01]);
+    out.extend_from_slice(&[0x00, 0x01]);
+    out.extend_from_slice(&[0x00, 0x00]);
+    out.extend_from_slice(&[0x00, 0x00]);
+    out.extend_from_slice(&req[12..q.question_end]);
+    out.extend_from_slice(&[0xC0, 0x0C]);
+    out.extend_from_slice(&[0x00, 0x1C, 0x00, 0x01]); // TYPE AAAA, CLASS IN
+    out.extend_from_slice(&ttl.to_be_bytes());
+    out.extend_from_slice(&[0x00, 0x10]);
+    out.extend_from_slice(&ip);
+    out
+}
+
+fn build_nodata_reply(req: &[u8]) -> Vec<u8> {
+    let q = parse_dns_question(req).expect("valid dns query");
+    let mut out = Vec::with_capacity(q.question_end);
+    out.extend_from_slice(&req[0..2]);
+    out.extend_from_slice(&[0x81, 0x80]);
+    out.extend_from_slice(&[0x00, 0x01]);
+    out.extend_from_slice(&[0x00, 0x00]);
+    out.extend_from_slice(&[0x00, 0x00]);
+    out.extend_from_slice(&[0x00, 0x00]);
+    out.extend_from_slice(&req[12..q.question_end]);
+    out
+}
+
+fn build_test_query_qtype(id: u16, host: &str, qtype: u16) -> Vec<u8> {
+    let mut pkt = build_dns_query(host, qtype);
+    pkt[0..2].copy_from_slice(&id.to_be_bytes());
+    pkt
+}
+
+async fn spawn_strategy_mock_udp_dns() -> (
+    SocketAddr,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = sock.local_addr().unwrap();
+    let a_hits = Arc::new(AtomicUsize::new(0));
+    let aaaa_hits = Arc::new(AtomicUsize::new(0));
+    let a_c = Arc::clone(&a_hits);
+    let aaaa_c = Arc::clone(&aaaa_hits);
+    let v6_addr: std::net::Ipv6Addr = "2001:db8::1".parse().unwrap();
+    let h = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        loop {
+            let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+                break;
+            };
+            let req = &buf[..n];
+            let q = parse_dns_question(req).unwrap();
+            if q.qtype == 1 {
+                a_c.fetch_add(1, Ordering::Relaxed);
+            } else if q.qtype == 28 {
+                aaaa_c.fetch_add(1, Ordering::Relaxed);
+            }
+            let resp = if q.qname.starts_with("v6only.") {
+                if q.qtype == 28 {
+                    build_aaaa_response(req, v6_addr.octets(), 120)
+                } else {
+                    build_nodata_reply(req)
+                }
+            } else if q.qname.starts_with("v4only.") {
+                if q.qtype == 1 {
+                    build_a_response(req, [10, 0, 0, 3], 120)
+                } else {
+                    build_nodata_reply(req)
+                }
+            } else if q.qtype == 1 {
+                build_a_response(req, [10, 0, 0, 1], 120)
+            } else if q.qtype == 28 {
+                build_aaaa_response(req, v6_addr.octets(), 120)
+            } else {
+                build_nodata_reply(req)
+            };
+            let _ = sock.send_to(&resp, peer).await;
+        }
+    });
+    (addr, a_hits, aaaa_hits, h)
+}
+
+#[tokio::test]
+async fn test_dns_server_query_strategies() {
+    let dir = temp_dir("strategy");
+    let direct_file = dir.join("direct");
+    std::fs::write(&direct_file, "direct.example\n").unwrap();
+
+    let (mock_addr, a_hits, aaaa_hits, h_mock) = spawn_strategy_mock_udp_dns().await;
+
+    // Scenario A: direct=ipv4_only, default=prefer_ipv4
+    let cfg_path_a = dir.join("cfg_a.json");
+    let cfg_json_a = serde_json::json!({
+        "inbounds": [{ "type": "http", "listen": "127.0.0.1:0" }],
+        "outbounds": { "default": ["socks5://127.0.0.1:1080"] },
+        "storage": { "directFile": direct_file.to_string_lossy(), "statFile": "" },
+        "dns": {
+            "enabled": true,
+            "listen": "127.0.0.1",
+            "port": 5353,
+            "timeout": "2s",
+            "servers": {
+                "direct": [{ "address": format!("udp://{mock_addr}"), "detour": "direct", "strategy": "ipv4_only" }],
+                "default": [{ "address": format!("udp://{mock_addr}"), "detour": "direct", "strategy": "prefer_ipv4" }]
+            },
+            "cache": { "enabled": true, "capacity": 128, "minTtl": "10s", "maxTtl": "600s", "negativeTtl": "30s" }
+        }
+    });
+    std::fs::write(&cfg_path_a, serde_json::to_vec_pretty(&cfg_json_a).unwrap()).unwrap();
+    let cfg_a = parse_config_file(&cfg_path_a.to_string_lossy(), None)
+        .unwrap()
+        .config;
+    let state_a = AppState::build(cfg_a).unwrap();
+
+    // ipv4_only: AAAA suppressed to NOERROR NODATA without hitting mock upstream
+    let r_v4_only_aaaa = state_a
+        .dns
+        .handle_query(&state_a, &build_test_query_qtype(1, "dual.direct.example", 28), false)
+        .await
+        .unwrap();
+    let m1 = extract_response_meta(&r_v4_only_aaaa).unwrap();
+    assert_eq!(m1.rcode, 0);
+    assert_eq!(m1.ancount, 0);
+    assert_eq!(aaaa_hits.load(Ordering::Relaxed), 0);
+
+    let r_v4_only_a = state_a
+        .dns
+        .handle_query(&state_a, &build_test_query_qtype(2, "dual.direct.example", 1), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        extract_ips(&r_v4_only_a),
+        vec![std::net::IpAddr::V4([10, 0, 0, 1].into())]
+    );
+    assert_eq!(a_hits.load(Ordering::Relaxed), 1);
+
+    // prefer_ipv4: AAAA dual-stack suppressed (and A gets cached); subsequent A hits cache!
+    let r_pref4_dual_aaaa = state_a
+        .dns
+        .handle_query(&state_a, &build_test_query_qtype(3, "dual.default.example", 28), false)
+        .await
+        .unwrap();
+    let m3 = extract_response_meta(&r_pref4_dual_aaaa).unwrap();
+    assert_eq!(m3.rcode, 0);
+    assert_eq!(m3.ancount, 0);
+    let a_after_dual_probe = a_hits.load(Ordering::Relaxed);
+    assert_eq!(a_after_dual_probe, 2);
+
+    let r_pref4_dual_a = state_a
+        .dns
+        .handle_query(&state_a, &build_test_query_qtype(4, "dual.default.example", 1), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        extract_ips(&r_pref4_dual_a),
+        vec![std::net::IpAddr::V4([10, 0, 0, 1].into())]
+    );
+    // Cache populated by the parallel A lookup inside prefer_ipv4
+    assert_eq!(a_hits.load(Ordering::Relaxed), a_after_dual_probe);
+
+    // prefer_ipv4: AAAA for IPv6-only host must NOT be suppressed
+    let r_pref4_v6only = state_a
+        .dns
+        .handle_query(&state_a, &build_test_query_qtype(5, "v6only.default.example", 28), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        extract_ips(&r_pref4_v6only),
+        vec!["2001:db8::1".parse::<std::net::IpAddr>().unwrap()]
+    );
+
+    // Scenario B: direct=ipv6_only, default=prefer_ipv6
+    a_hits.store(0, Ordering::Relaxed);
+    aaaa_hits.store(0, Ordering::Relaxed);
+    let cfg_path_b = dir.join("cfg_b.json");
+    let cfg_json_b = serde_json::json!({
+        "inbounds": [{ "type": "http", "listen": "127.0.0.1:0" }],
+        "outbounds": { "default": ["socks5://127.0.0.1:1080"] },
+        "storage": { "directFile": direct_file.to_string_lossy(), "statFile": "" },
+        "dns": {
+            "enabled": true,
+            "listen": "127.0.0.1",
+            "port": 5353,
+            "timeout": "2s",
+            "servers": {
+                "direct": [{ "address": format!("udp://{mock_addr}"), "detour": "direct", "strategy": "ipv6_only" }],
+                "default": [{ "address": format!("udp://{mock_addr}"), "detour": "direct", "strategy": "prefer_ipv6" }]
+            },
+            "cache": { "enabled": true, "capacity": 128, "minTtl": "10s", "maxTtl": "600s", "negativeTtl": "30s" }
+        }
+    });
+    std::fs::write(&cfg_path_b, serde_json::to_vec_pretty(&cfg_json_b).unwrap()).unwrap();
+    let cfg_b = parse_config_file(&cfg_path_b.to_string_lossy(), None)
+        .unwrap()
+        .config;
+    let state_b = AppState::build(cfg_b).unwrap();
+
+    // ipv6_only: A suppressed to NOERROR NODATA without querying upstream
+    let r_v6_only_a = state_b
+        .dns
+        .handle_query(&state_b, &build_test_query_qtype(6, "dual.direct.example", 1), false)
+        .await
+        .unwrap();
+    let m6 = extract_response_meta(&r_v6_only_a).unwrap();
+    assert_eq!(m6.rcode, 0);
+    assert_eq!(m6.ancount, 0);
+    assert_eq!(a_hits.load(Ordering::Relaxed), 0);
+
+    let r_v6_only_aaaa = state_b
+        .dns
+        .handle_query(&state_b, &build_test_query_qtype(7, "dual.direct.example", 28), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        extract_ips(&r_v6_only_aaaa),
+        vec!["2001:db8::1".parse::<std::net::IpAddr>().unwrap()]
+    );
+
+    // prefer_ipv6: A dual-stack suppressed when AAAA exists
+    let r_pref6_dual_a = state_b
+        .dns
+        .handle_query(&state_b, &build_test_query_qtype(8, "dual.default.example", 1), false)
+        .await
+        .unwrap();
+    let m8 = extract_response_meta(&r_pref6_dual_a).unwrap();
+    assert_eq!(m8.rcode, 0);
+    assert_eq!(m8.ancount, 0);
+
+    // prefer_ipv6: A for IPv4-only host returns real IPv4 A record
+    let r_pref6_v4only = state_b
+        .dns
+        .handle_query(&state_b, &build_test_query_qtype(9, "v4only.default.example", 1), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        extract_ips(&r_pref6_v4only),
+        vec![std::net::IpAddr::V4([10, 0, 0, 3].into())]
+    );
+
+    h_mock.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

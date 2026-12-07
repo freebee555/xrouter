@@ -9,10 +9,11 @@ use crate::config::parser::{
     parse_parent_proxy_url,
 };
 use crate::config::{
-    format_go_duration, parse_dns_server_address, parse_go_duration, parse_port_allow_entry,
-    parse_proxy_name, parse_rule_action, Config, DnsBlockResponse, DnsCacheConfig, DnsConfig,
-    DnsProto, DnsServerConfig, DnsServersConfig, ListenConfig, ParentKind, ParentProxyConfig,
-    PortRange, RuleSetConfig, DEFAULT_DNS_PORT, DEFAULT_TUNNEL_ALLOWED_PORTS,
+    format_go_duration, parse_dns_server_address, parse_dns_strategy, parse_go_duration,
+    parse_port_allow_entry, parse_proxy_name, parse_rule_action, Config, DnsBlockResponse,
+    DnsCacheConfig, DnsConfig, DnsProto, DnsServerConfig, DnsServersConfig, DnsStrategy,
+    ListenConfig, ParentKind, ParentProxyConfig, PortRange, RuleSetConfig, DEFAULT_DNS_PORT,
+    DEFAULT_TUNNEL_ALLOWED_PORTS,
 };
 use crate::error::{CowError, Result};
 use crate::url::{check_server_addr, expand_tilde, is_file_exists, split_host_port};
@@ -160,6 +161,8 @@ pub struct JsonDnsServer {
     pub detour: String,
     #[serde(alias = "sni", default, skip_serializing_if = "String::is_empty")]
     pub server_name: String,
+    #[serde(default, alias = "addressStrategy", skip_serializing_if = "String::is_empty")]
+    pub strategy: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -209,6 +212,8 @@ pub struct JsonDns {
     pub timeout: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block_response: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<JsonDnsCache>,
 }
@@ -727,6 +732,7 @@ fn parse_dns_server_list(list: &[JsonDnsServer], group: &str) -> Result<Vec<DnsS
                 item.detour
             )));
         };
+        let strategy = parse_dns_strategy(&item.strategy)?;
         out.push(DnsServerConfig {
             proto,
             raw_address: addr.to_string(),
@@ -735,6 +741,7 @@ fn parse_dns_server_list(list: &[JsonDnsServer], group: &str) -> Result<Vec<DnsS
             path,
             server_name: item.server_name.trim().to_string(),
             detour,
+            strategy,
         });
     }
     Ok(out)
@@ -825,6 +832,10 @@ fn parse_json_dns(jdns: &JsonDns, dns: &mut DnsConfig) -> Result<()> {
                 )));
             }
         }
+    }
+
+    if let Some(ref st) = jdns.strategy {
+        dns.strategy = parse_dns_strategy(st)?;
     }
 
     if let Some(ref jc) = jdns.cache {
@@ -1064,6 +1075,7 @@ pub fn config_to_json_string(cfg: &Config) -> Result<String> {
                     address: s.raw_address.clone(),
                     detour: s.detour.clone(),
                     server_name: s.server_name.clone(),
+                    strategy: s.strategy.as_str().to_string(),
                 })
                 .collect()
         };
@@ -1104,6 +1116,11 @@ pub fn config_to_json_string(cfg: &Config) -> Result<String> {
             },
             timeout: Some(format_go_duration(cfg.dns.timeout)),
             block_response: Some(cfg.dns.block_response.as_str().to_string()),
+            strategy: if cfg.dns.strategy == DnsStrategy::Default {
+                None
+            } else {
+                Some(cfg.dns.strategy.as_str().to_string())
+            },
             cache,
         })
     } else {
@@ -1295,9 +1312,13 @@ mod tests {
                 "listen": "::",
                 "port": 5353,
                 "protocols": ["udp", "tcp"],
+                "strategy": "prefer_ipv4",
                 "servers": {
-                    "direct": [{ "address": "https://223.5.5.5/dns-query", "detour": "direct" }],
-                    "proxy": [{ "address": "tls://dns.google:853", "detour": "follow", "sni": "dns.google" }],
+                    "direct": [{ "address": "https://223.5.5.5/dns-query", "detour": "direct", "strategy": "ipv4 only" }],
+                    "proxy": [
+                        { "address": "tls://dns.google:853", "detour": "follow", "sni": "dns.google", "strategy": "prefer-ipv6" },
+                        { "address": "udp://1.1.1.1:53", "detour": "proxy", "strategy": "ipv6_only" }
+                    ],
                     "default": [{ "address": "tcp://8.8.8.8", "detour": "proxy2" }]
                 },
                 "bootstrap": "223.5.5.5:53",
@@ -1330,6 +1351,19 @@ mod tests {
         assert_eq!(cfg.dns.block_response, DnsBlockResponse::Zero);
         assert_eq!(cfg.dns.cache.capacity, 2048);
         assert!(!cfg.dns.cache.serve_stale);
+        assert_eq!(cfg.dns.strategy, DnsStrategy::PreferIpv4);
+        assert_eq!(cfg.dns.servers.direct[0].strategy, DnsStrategy::Ipv4Only);
+        assert_eq!(cfg.dns.servers.proxy[0].strategy, DnsStrategy::PreferIpv6);
+        assert_eq!(cfg.dns.servers.proxy[1].strategy, DnsStrategy::Ipv6Only);
+        assert_eq!(
+            cfg.dns.servers.default[0].effective_strategy(cfg.dns.strategy),
+            DnsStrategy::PreferIpv4
+        );
+
+        let rt_json = config_to_json_string(&cfg).unwrap();
+        let mut cfg_rt = Config::default();
+        parse_json_config_str(&rt_json, &mut cfg_rt, false).unwrap();
+        assert_eq!(cfg_rt.dns, cfg.dns);
 
         // Invalid detour rejected
         let mut bad = Config::default();
@@ -1342,6 +1376,13 @@ mod tests {
         // Invalid protocol rejected
         assert!(parse_json_config_str(
             r#"{"dns":{"enabled":true,"protocols":["quic"],"servers":{"default":[{"address":"udp://1.1.1.1"}]}}}"#,
+            &mut bad,
+            false
+        ).is_err());
+
+        // Invalid strategy rejected
+        assert!(parse_json_config_str(
+            r#"{"dns":{"enabled":true,"servers":{"default":[{"address":"udp://1.1.1.1","strategy":"ipv5_only"}]}}}"#,
             &mut bad,
             false
         ).is_err());

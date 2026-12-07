@@ -1,15 +1,19 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_rustls::TlsConnector;
 
-use crate::config::{parse_dns_server_address, DnsProto, DnsServerConfig};
+use crate::config::{parse_dns_server_address, DnsProto, DnsServerConfig, DnsStrategy};
+use crate::dns::cache::{CacheLookup, DnsCacheKey};
 use crate::dns::router::{select_servers_for_plan, DnsRoutePlan, DnsUpstreamGroup};
-use crate::dns::wire::strip_edns_client_subnet;
+use crate::dns::wire::{
+    build_nodata_response, extract_response_meta, response_has_answer_type,
+    strip_edns_client_subnet, DnsQuestion,
+};
 use crate::error::{CowError, Result};
 use crate::inbound::socks5_udp::{encode_socks_udp_packet, parse_socks_udp_packet, unmap_sockaddr};
 use crate::state::AppState;
@@ -88,9 +92,19 @@ pub fn resolve_effective_detour(
     }
 }
 
+fn bootstrap_qtypes(strategy: DnsStrategy) -> &'static [u16] {
+    match strategy {
+        DnsStrategy::Ipv4Only => &[1],
+        DnsStrategy::Ipv6Only => &[28],
+        DnsStrategy::PreferIpv6 => &[28, 1],
+        DnsStrategy::Default | DnsStrategy::PreferIpv4 => &[1, 28],
+    }
+}
+
 async fn resolve_via_bootstrap(
     host: &str,
     bootstrap: &str,
+    strategy: DnsStrategy,
     timeout: Duration,
     tproxy_mark: i32,
 ) -> Result<IpAddr> {
@@ -100,7 +114,7 @@ async fn resolve_via_bootstrap(
         .map_err(|_| CowError::Message(format!("dns.bootstrap must be IP, got {bs_host:?}")))?;
     let bs_addr = SocketAddr::new(bs_ip, bs_port);
 
-    for qtype in [1u16, 28u16] {
+    for &qtype in bootstrap_qtypes(strategy) {
         let query = build_dns_query(host, qtype);
         let resp = match proto {
             DnsProto::Udp => query_udp_direct_raw(bs_addr, &query, timeout, tproxy_mark).await,
@@ -134,6 +148,7 @@ async fn resolve_via_bootstrap(
 async fn resolve_direct_dns_host(
     host: &str,
     bootstrap: &str,
+    strategy: DnsStrategy,
     timeout: Duration,
     tproxy_mark: i32,
 ) -> Result<IpAddr> {
@@ -142,7 +157,7 @@ async fn resolve_direct_dns_host(
         return Ok(ip);
     }
     if !bootstrap.is_empty() {
-        return resolve_via_bootstrap(clean, bootstrap, timeout, tproxy_mark).await;
+        return resolve_via_bootstrap(clean, bootstrap, strategy, timeout, tproxy_mark).await;
     }
     let sa = tokio::time::timeout(timeout, resolve_outbound_udp_addr(clean, 0, tproxy_mark))
         .await
@@ -162,6 +177,7 @@ async fn open_dns_tcp_stream(
             let ip = resolve_direct_dns_host(
                 &server.host,
                 &state.config.dns.bootstrap,
+                server.effective_strategy(state.config.dns.strategy),
                 timeout,
                 state.config.tproxy_mark,
             )
@@ -530,6 +546,7 @@ async fn query_single_server(
                 let ip = resolve_direct_dns_host(
                     &server.host,
                     &state.config.dns.bootstrap,
+                    server.effective_strategy(state.config.dns.strategy),
                     timeout,
                     state.config.tproxy_mark,
                 )
@@ -567,11 +584,95 @@ async fn query_single_server(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn query_with_strategy(
+    state: &AppState,
+    tls: &TlsConnector,
+    plan: &DnsRoutePlan,
+    srv: &DnsServerConfig,
+    detour: &EffectiveDetour,
+    eff_strategy: DnsStrategy,
+    q: &DnsQuestion,
+    raw_query: &[u8],
+    wire_query: &[u8],
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    if q.qclass == 1 && (q.qtype == 1 || q.qtype == 28) {
+        match eff_strategy {
+            DnsStrategy::Ipv4Only if q.qtype == 28 => {
+                return Ok(build_nodata_response(raw_query, q));
+            }
+            DnsStrategy::Ipv6Only if q.qtype == 1 => {
+                return Ok(build_nodata_response(raw_query, q));
+            }
+            DnsStrategy::PreferIpv4 if q.qtype == 28 => {
+                return query_prefer_family(
+                    state, tls, plan, srv, detour, q, raw_query, wire_query, 1, timeout,
+                )
+                .await;
+            }
+            DnsStrategy::PreferIpv6 if q.qtype == 1 => {
+                return query_prefer_family(
+                    state, tls, plan, srv, detour, q, raw_query, wire_query, 28, timeout,
+                )
+                .await;
+            }
+            _ => {}
+        }
+    }
+    query_single_server(state, tls, srv, detour, wire_query, timeout).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn query_prefer_family(
+    state: &AppState,
+    tls: &TlsConnector,
+    plan: &DnsRoutePlan,
+    srv: &DnsServerConfig,
+    detour: &EffectiveDetour,
+    q: &DnsQuestion,
+    raw_query: &[u8],
+    wire_query: &[u8],
+    preferred_qtype: u16,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    let pref_key = DnsCacheKey {
+        qname: q.qname.clone(),
+        qtype: preferred_qtype,
+        qclass: q.qclass,
+        route_key: plan.route_cache_key.clone(),
+    };
+    if let CacheLookup::Fresh { wire, .. } = state.dns.cache.get(&pref_key, Instant::now()) {
+        if response_has_answer_type(&wire, preferred_qtype) {
+            return Ok(build_nodata_response(raw_query, q));
+        }
+        return query_single_server(state, tls, srv, detour, wire_query, timeout).await;
+    }
+
+    let pref_query = build_dns_query(&q.qname, preferred_qtype);
+    let (main_res, pref_res) = tokio::join!(
+        query_single_server(state, tls, srv, detour, wire_query, timeout),
+        query_single_server(state, tls, srv, detour, &pref_query, timeout)
+    );
+    if let Ok(pref_wire) = pref_res {
+        if let Ok(meta) = extract_response_meta(&pref_wire) {
+            state
+                .dns
+                .cache
+                .put(pref_key, pref_wire.clone(), &meta, Instant::now());
+        }
+        if response_has_answer_type(&pref_wire, preferred_qtype) {
+            return Ok(build_nodata_response(raw_query, q));
+        }
+    }
+    main_res
+}
+
 pub async fn query_upstream_group(
     state: &AppState,
     tls: &TlsConnector,
     plan: &DnsRoutePlan,
-    qname: &str,
+    q: &DnsQuestion,
     raw_query: &[u8],
 ) -> Result<Vec<u8>> {
     let dns_cfg = &state.config.dns;
@@ -602,12 +703,26 @@ pub async fn query_upstream_group(
             state.config.always_proxy,
             has_default_parent,
         );
-        match query_single_server(state, tls, srv, &detour, wire_query, timeout).await {
+        let eff_strategy = srv.effective_strategy(dns_cfg.strategy);
+        match query_with_strategy(
+            state,
+            tls,
+            plan,
+            srv,
+            &detour,
+            eff_strategy,
+            q,
+            raw_query,
+            wire_query,
+            timeout,
+        )
+        .await
+        {
             Ok(resp) => return Ok(resp),
             Err(e) => {
                 state.faults.record(
                     "dns",
-                    qname,
+                    &q.qname,
                     &format!("{} ({})", srv.raw_address, detour.label()),
                     &e.to_string(),
                 );

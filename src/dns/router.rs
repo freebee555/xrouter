@@ -193,6 +193,7 @@ mod tests {
             path: String::new(),
             server_name: String::new(),
             detour: detour.into(),
+            strategy: crate::config::DnsStrategy::Default,
         }
     }
 

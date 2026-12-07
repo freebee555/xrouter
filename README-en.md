@@ -2,7 +2,7 @@
 
 xRouter is an intelligent HTTP / SOCKS5 / Mixed / TPROXY routing proxy server built in Rust. It automatically detects unreachable or disrupted direct connections and dynamically routes only affected traffic through upstream proxies, paired with custom rulesets and an embedded Web diagnostics dashboard.
 
-Current version: V1.2 (`1.2.1`)
+Current version: V1.2 (`1.2.2`)
 
 ## Features
 
@@ -181,14 +181,14 @@ Enable the `"dns"` module in `config.json` to run a dual-protocol (**UDP + TCP**
   "bootstrap": "223.5.5.5:53",
   "servers": {
     "direct": [
-      { "address": "https://dns.alidns.com/dns-query", "detour": "direct" }
+      { "address": "https://dns.alidns.com/dns-query", "detour": "direct", "strategy": "prefer_ipv4" }
     ],
     "proxy": [
-      { "address": "https://dns.google/dns-query", "detour": "proxy" },
-      { "address": "tls://1.1.1.1:853", "sni": "cloudflare-dns.com", "detour": "proxy" }
+      { "address": "https://dns.google/dns-query", "detour": "proxy", "strategy": "ipv4_only" },
+      { "address": "tls://1.1.1.1:853", "sni": "cloudflare-dns.com", "detour": "proxy", "strategy": "ipv4_only" }
     ],
     "default": [
-      { "address": "https://dns.alidns.com/dns-query", "detour": "direct" }
+      { "address": "https://dns.alidns.com/dns-query", "detour": "direct", "strategy": "prefer_ipv4" }
     ]
   },
   "cache": {
@@ -202,7 +202,7 @@ Enable the `"dns"` module in `config.json` to run a dual-protocol (**UDP + TCP**
 }
 ```
 
-- **Upstream protocols & per-server `detour`**: Supports `https://` (DoH), `tls://` (DoT), `tcp://`, and `udp://` with optional `sni`/`serverName`, `bootstrap` resolvers, and per-server `detour` (`"direct"`, `"proxy"`, a named proxy such as `"proxy1"`, or `"follow"` to follow the matched rule's named proxy).
+- **Upstream protocols, per-server `detour`, and query strategy**: Supports `https://` (DoH), `tls://` (DoT), `tcp://`, and `udp://` with optional `sni`/`serverName`, `bootstrap` resolvers, per-server `detour` (`"direct"`, `"proxy"`, a named proxy such as `"proxy1"`, or `"follow"` to follow the matched rule's named proxy), and per-server IP family `strategy` (`"ipv4_only"`, `"ipv6_only"`, `"prefer_ipv4"`, `"prefer_ipv6"`, or top-level `dns.strategy` default).
 - **Strict anti-DNS-leak routing**: Shares routing evaluation (`direct`, `blocked`, `ruleSet`, `alwaysProxy`) with the proxy core. Proxied domains only query `servers.proxy` -> `servers.default`, **never fall back to `servers.direct` or `/etc/resolv.conf`**, strip EDNS Client Subnet (ECS) on proxy queries, and return `SERVFAIL` on upstream failure.
 - **DNS cache**: Built-in LRU cache with Singleflight request coalescing, automatic remaining-TTL rewrite, positive/negative caching, `serveStale`, and automatic invalidation on rule reloads or Web UI overrides.
 

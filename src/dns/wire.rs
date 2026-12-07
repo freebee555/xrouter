@@ -417,6 +417,51 @@ pub fn build_error_response(query: &[u8], q: &DnsQuestion, rcode: u8) -> Vec<u8>
     out
 }
 
+pub fn build_nodata_response(query: &[u8], q: &DnsQuestion) -> Vec<u8> {
+    build_error_response(query, q, 0)
+}
+
+/// Checks whether a DNS wire response is NOERROR (`rcode == 0`) and contains
+/// at least one Answer RR whose type matches `want_type` (CNAME-only answers return `false`).
+pub fn response_has_answer_type(pkt: &[u8], want_type: u16) -> bool {
+    if pkt.len() < 12 || (pkt[3] & 0x0F) != 0 {
+        return false;
+    }
+    let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]);
+    let ancount = u16::from_be_bytes([pkt[6], pkt[7]]);
+    if ancount == 0 {
+        return false;
+    }
+    let mut pos = 12usize;
+    for _ in 0..qdcount {
+        let Some(next) = skip_dns_name(pkt, pos) else {
+            return false;
+        };
+        if next + 4 > pkt.len() {
+            return false;
+        }
+        pos = next + 4;
+    }
+    for _ in 0..ancount {
+        let Some(next) = skip_dns_name(pkt, pos) else {
+            return false;
+        };
+        if next + 10 > pkt.len() {
+            return false;
+        }
+        let rtype = u16::from_be_bytes([pkt[next], pkt[next + 1]]);
+        if rtype == want_type {
+            return true;
+        }
+        let rdlen = u16::from_be_bytes([pkt[next + 8], pkt[next + 9]]) as usize;
+        pos = next + 10 + rdlen;
+        if pos > pkt.len() {
+            return false;
+        }
+    }
+    false
+}
+
 pub fn build_blocked_response(
     query: &[u8],
     q: &DnsQuestion,
@@ -539,5 +584,13 @@ mod tests {
         let meta_stale = extract_response_meta(&stale).unwrap();
         assert_eq!(meta_stale.id, 0x9999);
         assert_eq!(meta_stale.min_ttl, Some(5));
+
+        let nodata = build_nodata_response(&q_pkt, &q);
+        let meta_nodata = extract_response_meta(&nodata).unwrap();
+        assert_eq!(meta_nodata.rcode, 0);
+        assert_eq!(meta_nodata.ancount, 0);
+        assert!(!response_has_answer_type(&nodata, 1));
+        assert!(response_has_answer_type(&zero, 1));
+        assert!(!response_has_answer_type(&zero, 28));
     }
 }

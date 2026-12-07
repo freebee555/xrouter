@@ -157,7 +157,17 @@ pub fn diagnose_route(
                     state.config.always_proxy,
                     has_parent,
                 );
-                format!("{} (detour: {})", srv.raw_address, eff.label())
+                let eff_strategy = srv.effective_strategy(state.config.dns.strategy);
+                if eff_strategy == crate::config::DnsStrategy::Default {
+                    format!("{} (detour: {})", srv.raw_address, eff.label())
+                } else {
+                    format!(
+                        "{} (detour: {}, strategy: {})",
+                        srv.raw_address,
+                        eff.label(),
+                        eff_strategy.as_str()
+                    )
+                }
             })
             .collect();
         (group_label, upstreams)

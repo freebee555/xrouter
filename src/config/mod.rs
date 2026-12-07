@@ -320,6 +320,45 @@ impl DnsProto {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DnsStrategy {
+    #[default]
+    Default,
+    Ipv4Only,
+    Ipv6Only,
+    PreferIpv4,
+    PreferIpv6,
+}
+
+impl DnsStrategy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DnsStrategy::Default => "",
+            DnsStrategy::Ipv4Only => "ipv4_only",
+            DnsStrategy::Ipv6Only => "ipv6_only",
+            DnsStrategy::PreferIpv4 => "prefer_ipv4",
+            DnsStrategy::PreferIpv6 => "prefer_ipv6",
+        }
+    }
+}
+
+pub fn parse_dns_strategy(raw: &str) -> Result<DnsStrategy> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" => Ok(DnsStrategy::Default),
+        "ipv4_only" | "ipv4-only" | "ipv4 only" | "ipv4only" => Ok(DnsStrategy::Ipv4Only),
+        "ipv6_only" | "ipv6-only" | "ipv6 only" | "ipv6only" => Ok(DnsStrategy::Ipv6Only),
+        "prefer_ipv4" | "prefer-ipv4" | "prefer ipv4" | "preferipv4" => {
+            Ok(DnsStrategy::PreferIpv4)
+        }
+        "prefer_ipv6" | "prefer-ipv6" | "prefer ipv6" | "preferipv6" => {
+            Ok(DnsStrategy::PreferIpv6)
+        }
+        other => Err(CowError::Config(format!(
+            "invalid dns strategy {other:?} (expected ipv4_only, ipv6_only, prefer_ipv4, or prefer_ipv6)"
+        ))),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DnsServerConfig {
     pub proto: DnsProto,
@@ -329,6 +368,17 @@ pub struct DnsServerConfig {
     pub path: String,
     pub server_name: String,
     pub detour: String,
+    pub strategy: DnsStrategy,
+}
+
+impl DnsServerConfig {
+    pub fn effective_strategy(&self, fallback: DnsStrategy) -> DnsStrategy {
+        if self.strategy == DnsStrategy::Default {
+            fallback
+        } else {
+            self.strategy
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -394,6 +444,7 @@ pub struct DnsConfig {
     pub bootstrap: String,
     pub timeout: Duration,
     pub block_response: DnsBlockResponse,
+    pub strategy: DnsStrategy,
     pub cache: DnsCacheConfig,
 }
 
@@ -409,6 +460,7 @@ impl Default for DnsConfig {
             bootstrap: String::new(),
             timeout: DEFAULT_DNS_TIMEOUT,
             block_response: DnsBlockResponse::Nxdomain,
+            strategy: DnsStrategy::Default,
             cache: DnsCacheConfig::default(),
         }
     }
