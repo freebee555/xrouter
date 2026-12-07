@@ -97,10 +97,11 @@ listen = http://127.0.0.1:7777
 #tproxySniff = true
 #tproxySniffTimeout = 150ms
 
-# Override stat/proxy.sites/direct.sites file paths (defaults to config directory)
+# Override stat/proxy.sites/direct.sites/block.sites file paths (defaults to config directory)
 #statFile = <dir to rc file>/stat
 #proxyFile = <dir to rc file>/proxy.sites
 #directFile = <dir to rc file>/direct.sites
+#blockFile = <dir to rc file>/block.sites
 
 #############################
 # Custom rulesets (sing-box JSON & SRS)

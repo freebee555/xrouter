@@ -179,9 +179,12 @@ pub fn trim_last_dot(s: &str) -> &str {
 }
 
 /// Extracts second-level domain (or third-level for `.com.hk`, `.co.uk`, `.edu.cn`, etc.).
-/// Returns `""` only for dotless hostnames; returns the IP string for IP addresses.
+/// Returns `""` for simple hostnames without dots and private/loopback IPs.
 pub fn host_to_domain(host: &str) -> String {
-    let (is_ip, _) = host_is_ip(host);
+    let (is_ip, is_private) = host_is_ip(host);
+    if is_private {
+        return String::new();
+    }
     if is_ip {
         return host.trim_start_matches('[').trim_end_matches(']').to_string();
     }
@@ -293,6 +296,27 @@ pub fn top_level_domains_sorted() -> Vec<&'static str> {
     v
 }
 
+/// Returns true for local/private hostnames (dotless names, `localhost`, `.local`, `.lan`, etc.).
+/// Public/private IP literals are NOT treated as local domains (check `host_is_ip` separately).
+pub fn is_local_or_private_domain(host: &str) -> bool {
+    let s = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if s.is_empty() || host_is_ip(&s).0 {
+        return false;
+    }
+    if !s.contains('.') || s == "localhost" {
+        return true;
+    }
+    const LOCAL_SUFFIXES: &[&str] = &[
+        ".localhost",
+        ".local",
+        ".lan",
+        ".home",
+        ".internal",
+        ".arpa",
+    ];
+    LOCAL_SUFFIXES.iter().any(|sfx| s.ends_with(sfx))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,10 +330,10 @@ mod tests {
             ("bbc.co.uk", "bbc.co.uk"),
             ("a.b.edu.cn", "b.edu.cn"),
             ("localhost", ""),
-            ("127.0.0.1", "127.0.0.1"),
-            ("192.168.1.1", "192.168.1.1"),
-            ("10.0.0.1", "10.0.0.1"),
-            ("172.16.0.1", "172.16.0.1"),
+            ("127.0.0.1", ""),
+            ("192.168.1.1", ""),
+            ("10.0.0.1", ""),
+            ("172.16.0.1", ""),
             ("8.8.8.8", "8.8.8.8"),
             ("example.com.", "example.com"),
         ];
@@ -349,5 +373,25 @@ mod tests {
         assert_eq!(host_is_ip("[fe80::1]"), (true, true));
         assert_eq!(host_is_ip("[2606:4700:4700::1111]"), (true, false));
         assert_eq!(host_is_ip("example.com"), (false, false));
+    }
+
+    #[test]
+    fn test_is_local_or_private_domain() {
+        assert!(is_local_or_private_domain("localhost"));
+        assert!(is_local_or_private_domain("printer.local"));
+        assert!(is_local_or_private_domain("ROUTER.LAN."));
+        assert!(is_local_or_private_domain("nas"));
+        assert!(is_local_or_private_domain("server.home"));
+        assert!(is_local_or_private_domain("svc.internal"));
+        assert!(is_local_or_private_domain("1.168.192.in-addr.arpa"));
+        assert!(is_local_or_private_domain("app.localhost"));
+
+        assert!(!is_local_or_private_domain(""));
+        assert!(!is_local_or_private_domain("google.com"));
+        assert!(!is_local_or_private_domain("8.8.8.8"));
+        assert!(!is_local_or_private_domain("192.168.1.1"));
+        assert!(!is_local_or_private_domain("2606:4700:4700::1111"));
+        assert!(!is_local_or_private_domain("[2606:4700:4700::1111]"));
+        assert!(!is_local_or_private_domain("::1"));
     }
 }

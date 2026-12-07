@@ -79,28 +79,63 @@ var topLevel = {{\n\
 \n\
 function hostIsIP(host) {{\n\
 \tif (host.indexOf(':') !== -1) {{\n\
-\t\treturn true;\n\
+\t\tvar h = host.toLowerCase();\n\
+\t\tif (h.charAt(0) === '[' && h.charAt(h.length - 1) === ']') {{\n\
+\t\t\th = h.substring(1, h.length - 1);\n\
+\t\t}}\n\
+\t\tif (h === '::1' || h === '::' ||\n\
+\t\t\th.indexOf('fe80:') === 0 ||\n\
+\t\t\th.indexOf('fc') === 0 || h.indexOf('fd') === 0 ||\n\
+\t\t\th.indexOf('::ffff:') === 0) {{\n\
+\t\t\treturn [true, true];\n\
+\t\t}}\n\
+\t\treturn [true, false];\n\
 \t}}\n\
 \tvar part = host.split('.');\n\
 \tif (part.length != 4) {{\n\
-\t\treturn false;\n\
+\t\treturn [false, false];\n\
 \t}}\n\
 \tvar n;\n\
 \tfor (var i = 3; i >= 0; i--) {{\n\
 \t\tif (part[i].length === 0 || part[i].length > 3) {{\n\
-\t\t\treturn false;\n\
+\t\t\treturn [false, false];\n\
 \t\t}}\n\
 \t\tn = Number(part[i]);\n\
 \t\tif (isNaN(n) || n < 0 || n > 255) {{\n\
-\t\t\treturn false;\n\
+\t\t\treturn [false, false];\n\
+\t\t}}\n\
+\t\tpart[i] = n;\n\
+\t}}\n\
+\tvar priv = part[0] === 127 || part[0] === 10 ||\n\
+\t\t(part[0] === 172 && part[1] >= 16 && part[1] <= 31) ||\n\
+\t\t(part[0] === 192 && part[1] === 168) ||\n\
+\t\t(part[0] === 169 && part[1] === 254) ||\n\
+\t\t(part[0] === 0 && part[1] === 0 && part[2] === 0 && part[3] === 0);\n\
+\treturn [true, priv];\n\
+}}\n\
+\n\
+function isLocalDomain(host) {{\n\
+\tvar h = host.toLowerCase();\n\
+\tif (h.charAt(h.length - 1) === '.') {{\n\
+\t\th = h.substring(0, h.length - 1);\n\
+\t}}\n\
+\tif (h === 'localhost' || h.indexOf('.') === -1) {{\n\
+\t\treturn true;\n\
+\t}}\n\
+\tvar sfxs = ['.localhost', '.local', '.lan', '.home', '.internal', '.arpa'];\n\
+\tfor (var i = 0; i < sfxs.length; i++) {{\n\
+\t\tvar s = sfxs[i];\n\
+\t\tif (h.length > s.length && h.indexOf(s, h.length - s.length) !== -1) {{\n\
+\t\t\treturn true;\n\
 \t\t}}\n\
 \t}}\n\
-\treturn true;\n\
+\treturn false;\n\
 }}\n\
 \n\
 function host2Domain(host) {{\n\
-\tif (hostIsIP(host)) {{\n\
-\t\treturn host;\n\
+\tvar ipInfo = hostIsIP(host);\n\
+\tif (ipInfo[0]) {{\n\
+\t\treturn ipInfo[1] ? '' : host;\n\
 \t}}\n\
 \n\
 \tvar lastDot = host.lastIndexOf('.');\n\
@@ -123,6 +158,14 @@ function host2Domain(host) {{\n\
 }}\n\
 \n\
 function FindProxyForURL(url, host) {{\n\
+\tvar ipInfo = hostIsIP(host);\n\
+\tif (ipInfo[0]) {{\n\
+\t\tif (ipInfo[1]) return direct;\n\
+\t\treturn directAcc[host] ? direct : httpProxy;\n\
+\t}}\n\
+\tif (isLocalDomain(host)) {{\n\
+\t\treturn direct;\n\
+\t}}\n\
 \tvar domain = host2Domain(host);\n\
 \tif (host.length == domain.length) {{\n\
 \t\treturn directAcc[host] ? direct : httpProxy;\n\

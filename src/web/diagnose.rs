@@ -131,6 +131,8 @@ pub fn diagnose_route(
     let would_race = net_lower == "tcp"
         && decision.mode == RouteMode::Direct
         && decision.reason != "always-direct"
+        && decision.reason != "private-ip"
+        && decision.reason != "local-domain"
         && decision.reason != "no-parent"
         && !decision.reason.starts_with("ruleset:")
         && !state.config.race_delay.is_zero()

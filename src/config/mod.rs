@@ -47,6 +47,7 @@ pub const NEW_LINE: &str = "\r\n";
 
 pub const PROXY_SITES_FNAME: &str = "proxy.sites";
 pub const DIRECT_SITES_FNAME: &str = "direct.sites";
+pub const BLOCK_SITES_FNAME: &str = "block.sites";
 
 pub fn get_default_rc_file() -> String {
     #[cfg(not(windows))]
@@ -279,6 +280,7 @@ pub struct Config {
     pub stat_file: String,
     pub proxy_file: String,
     pub direct_file: String,
+    pub block_file: String,
     pub fault_file: String,
 
     pub print_ver: bool,
@@ -625,6 +627,7 @@ impl Config {
             stat_file: join_dir(STAT_FNAME),
             proxy_file: join_dir(PROXY_SITES_FNAME),
             direct_file: join_dir(DIRECT_SITES_FNAME),
+            block_file: join_dir(BLOCK_SITES_FNAME),
             fault_file: join_dir("faults.json"),
             print_ver: false,
             estimate_timeout: true,

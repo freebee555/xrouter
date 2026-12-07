@@ -13,7 +13,7 @@ xRouter 是一个基于 Rust 构建的智能 HTTP / SOCKS5 / Mixed / TPROXY 路�
 - **SOCKS5 / HTTP CONNECT 上游代理** — 支持 SOCKS5 与轻量 HTTP CONNECT 上游节点（可选用户名/密码认证），支持多地址故障转移及按分流规则指定 `proxy` / `proxy1` / `proxy2`
 - **自适应智能路由** — 自动学习网络可达性状态，动态在直连与上游代理间切换；支持错峰竞速连接（`raceDelay`）与动态超时校准
 - **PAC 自动生成** — 确认可稳定直连的域名自动纳入 PAC 列表，提升直连访问效率
-- **内置常用直连表** — 内置常见本地与常用直连域名表，减少冷启动探测开销
+- **内置私网与本地直连捷径** — 内置私网 IP 及 `.local` / `.lan` 等本地域名直连捷径，公网直连/代理/屏蔽规则完全由 `config.json` 与 `*.sites` 控制
 - **客户端认证** — 支持 IPv4/IPv6 CIDR 白名单与用户名/密码认证（Basic/Digest，同时覆盖 HTTP 与 SOCKS5）
 - **自定义规则集引擎** — 支持本地或远程 sing-box JSON / SRS 二进制规则集（`direct` / `proxy` / `proxy1..N` / `block`），支持后台热更新与零停机切换
 - **内置 Web 状态/诊断/路由面板** — 单二进制内嵌面板（无外部前端依赖），提供实时上下行流量、规则命中统计、健康指标、持久化故障摘要（`faults.json`）、只读路由诊断、实时事件观察与一键覆盖直连/代理/恢复学习状态
@@ -178,20 +178,21 @@ table inet xrouter_tproxy {
 }
 ```
 
-## 手动指定直连与强制代理域名
+## 手动指定直连、代理与屏蔽规则（`.sites`）
 
-配置文件所在目录下的 `direct.sites` 和 `proxy.sites` 文件用于手动指定域名或 IP（支持每 5 秒自动热重载及 Unix `SIGHUP` 信号立即重载）。
+配置文件所在目录下的 `direct.sites`、`proxy.sites` 与 `block.sites` 文件用于手动指定域名、IP 或 IPv4/IPv6 CIDR 网段（支持每 5 秒自动热重载及 Unix `SIGHUP` 信号立即重载）。
 
 每行一个条目：
 
 - 二级域名如 `example.com` 匹配 `*.example.com`
 - `com.hk`、`edu.cn` 等双后缀域按主域名规则匹配
-- 三级及以上子域名或 IP 做精确匹配，如 `sub.example.com`
+- 三级及以上子域名或单个 IP 做精确匹配，如 `sub.example.com`、`8.8.8.8`
+- CIDR 网段支持 IPv4/IPv6，如 `10.20.0.0/16`、`203.0.113.0/24`、`2408:8000::/20`
 
 ## 路由工作原理
 
 1. 客户端请求到达 xRouter
-2. 依次检查手动名单（`direct.sites`/`proxy.sites`）、自定义 `ruleSet`、全局策略及历史学习统计（程序内不内置任何直连/代理域名或 IP 列表）
+2. 依次检查手动名单（`block.sites`/`direct.sites`/`proxy.sites`）、自定义 `ruleSet`、内置私网 IP 与 `.local`/`.lan` 本地域名直连捷径、`alwaysProxy` 全局策略及历史学习统计（程序内不内置公网域名表）
 3. 已知直连可达 → 直接连接目标服务器
 4. 已知直连受阻 → 通过上游代理连接
 5. 未知站点 → 优先直连探测（或按 `raceDelay` 进行错峰竞速），出现直连异常则切换至上游代理并记录临时状态
@@ -237,7 +238,7 @@ xRouter 将连接被重置、连接超时、首包读取超时、TLS 握手注�
 ```
 
 - **多协议上游与独立 `detour` / 查询策略**：支持 `https://`（DoH）、`tls://`（DoT）、`tcp://`、`udp://`，支持指定 `sni` / `serverName`、`bootstrap` 解析、每条上游独立 `detour`（`"direct"`、`"proxy"`、命名代理如 `"proxy1"` 或 `"follow"` 跟随命中规则的命名代理），以及每条上游独立的 IP 协议查询策略 `strategy`（`"ipv4_only"`、`"ipv6_only"`、`"prefer_ipv4"`、`"prefer_ipv6"`，亦可在 `"dns"` 顶层设默认 `strategy`）。
-- **严格防 DNS 泄漏**：与代理引擎共享 `direct` / `blocked` / `ruleSet` / `alwaysProxy` 规则判定。判定走代理的域名严格只查询 `servers.proxy` → `servers.default`，**绝不回退到 `servers.direct` 或系统 `/etc/resolv.conf`**，且自动剥离 EDNS Client Subnet（ECS），失败直接返回 `SERVFAIL`。
+- **严格防 DNS 泄漏**：与代理引擎共享 `direct` / `proxy` / `block` / `ruleSet` / 私网及本地直连 / `alwaysProxy` 规则判定。判定走代理的域名严格只查询 `servers.proxy` → `servers.default`，**绝不回退到 `servers.direct` 或系统 `/etc/resolv.conf`**，且自动剥离 EDNS Client Subnet（ECS），失败直接返回 `SERVFAIL`。
 - **高性能缓存**：内置 LRU + Singleflight 并发合并缓存，自动按剩余 TTL 递减改写响应包，支持正负缓存、`minTtl`/`maxTtl`/`negativeTtl` 与 `serveStale`，规则更新或 Web UI 纠偏后自动失效。
 
 ## 技术栈

@@ -489,6 +489,12 @@ pub fn parse_config_file(rc_path: &str, cli_override: Option<&RunArgs>) -> Resul
                     .map_err(|e| CowError::Config(format!("direct file: {e}")))?;
                 cfg.direct_file = p;
             }
+            "blockFile" => {
+                let p = expand_tilde(val);
+                is_file_exists(&p)
+                    .map_err(|e| CowError::Config(format!("block file: {e}")))?;
+                cfg.block_file = p;
+            }
             "userPasswd" => {
                 if !is_user_passwd_valid(val) {
                     return Err(CowError::Config(

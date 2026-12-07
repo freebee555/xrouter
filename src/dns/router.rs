@@ -2,6 +2,7 @@ use crate::config::{DnsConfig, DnsServerConfig};
 use crate::route::decision::{decide_initial_route, RouteMode};
 use crate::state::AppState;
 use crate::url::{host_to_domain, Url};
+pub use crate::url::is_local_or_private_domain;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DnsUpstreamGroup {
@@ -82,6 +83,8 @@ pub fn decide_dns_route(state: &AppState, qname: &str) -> DnsRoutePlan {
         }
         RouteMode::Direct => {
             let explicit_direct = decision.reason == "always-direct"
+                || decision.reason == "private-ip"
+                || decision.reason == "local-domain"
                 || decision.reason.starts_with("ruleset:")
                 || vc.is_confirmed_direct();
             if explicit_direct {
@@ -175,10 +178,12 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let direct_f = dir.join("direct.sites");
         let proxy_f = dir.join("proxy.sites");
+        let block_f = dir.join("block.sites");
         let ads_f = dir.join("ads.json");
         let google_f = dir.join("google.json");
-        std::fs::write(&direct_f, "cn-manual.com\nprinter.local\n").unwrap();
+        std::fs::write(&direct_f, "cn-manual.com\n").unwrap();
         std::fs::write(&proxy_f, "proxy-manual.com\n").unwrap();
+        std::fs::write(&block_f, "manual-block.com\n").unwrap();
         std::fs::write(&ads_f, r#"{"version":2,"rules":[{"domain_suffix":["doubleclick.net"]}]}"#).unwrap();
         std::fs::write(&google_f, r#"{"version":2,"rules":[{"domain_suffix":["google.com"]}]}"#).unwrap();
 
@@ -187,6 +192,7 @@ mod tests {
             fault_file: String::new(),
             direct_file: direct_f.to_string_lossy().into_owned(),
             proxy_file: proxy_f.to_string_lossy().into_owned(),
+            block_file: block_f.to_string_lossy().into_owned(),
             parents: vec![ParentProxyConfig {
                 name: String::new(),
                 order: 0,
@@ -229,8 +235,12 @@ mod tests {
         let _ = parse_ruleset_bytes(br#"{"version":2,"rules":[]}"#, "json").unwrap();
 
         assert_eq!(decide_dns_route(&state, "ad.doubleclick.net").group, DnsUpstreamGroup::Block);
+        assert_eq!(decide_dns_route(&state, "manual-block.com").group, DnsUpstreamGroup::Block);
         assert_eq!(decide_dns_route(&state, "cn-manual.com").group, DnsUpstreamGroup::Direct);
-        assert_eq!(decide_dns_route(&state, "printer.local").group, DnsUpstreamGroup::Direct);
+        let local_plan = decide_dns_route(&state, "printer.local");
+        assert_eq!(local_plan.group, DnsUpstreamGroup::Direct);
+        assert_eq!(local_plan.reason, "local-domain");
+        assert_eq!(decide_dns_route(&state, "router.lan").group, DnsUpstreamGroup::Direct);
         assert_eq!(decide_dns_route(&state, "proxy-manual.com").group, DnsUpstreamGroup::Proxy);
         // No built-in hardcoded proxy/direct domains (unlisted goes to Default)
         assert_eq!(decide_dns_route(&state, "youtube.com").group, DnsUpstreamGroup::Default);

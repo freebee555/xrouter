@@ -106,7 +106,7 @@ echo "Installing binary from $BIN_PATH -> $INSTALL_BIN"
 install -m 0755 "$BIN_PATH" "$INSTALL_BIN"
 
 mkdir -p "$CONF_DIR"
-touch "$CONF_DIR/direct.sites" "$CONF_DIR/proxy.sites"
+touch "$CONF_DIR/direct.sites" "$CONF_DIR/proxy.sites" "$CONF_DIR/block.sites"
 
 if [[ -f "$CONF_DIR/config.json" ]]; then
     CONF_FILE="$CONF_DIR/config.json"

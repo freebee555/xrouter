@@ -6,7 +6,7 @@ use crate::auth::AuthManager;
 use crate::cli::args::CheckArgs;
 use crate::config::parser::parse_config_file;
 use crate::config::{is_proxy_rule_action, DnsProto, ListenConfig, ParentKind};
-use crate::route::sitestat::read_user_site_lists;
+use crate::route::sitestat::{parse_site_cidr, read_user_site_lists};
 use crate::ruleset::{
     parse_ruleset_bytes, read_file_limited, rule_cache_file_path, CompiledRuleSet,
     MAX_RULESET_DOWNLOAD_BYTES,
@@ -328,11 +328,27 @@ pub fn run_config_check(rc_path: &str) -> CheckReport {
         );
     }
 
-    match read_user_site_lists(&cfg.direct_file, &cfg.proxy_file) {
-        Ok(_) => report.add_ok("lists", "user direct.sites/proxy.sites files readable"),
+    match read_user_site_lists(&cfg.direct_file, &cfg.proxy_file, &cfg.block_file) {
+        Ok((d_list, p_list, b_list)) => {
+            report.add_ok("lists", "user direct.sites/proxy.sites/block.sites files readable");
+            for (fname, list) in [
+                ("direct.sites", d_list),
+                ("proxy.sites", p_list),
+                ("block.sites", b_list),
+            ] {
+                for entry in list {
+                    if entry.contains('/') && parse_site_cidr(&entry).is_none() {
+                        report.add_warn(
+                            "lists",
+                            format!("ignoring invalid CIDR entry {entry:?} in {fname}"),
+                        );
+                    }
+                }
+            }
+        }
         Err(e) => report.add_error(
             "lists",
-            format!("failed reading direct.sites/proxy.sites files: {e}"),
+            format!("failed reading direct.sites/proxy.sites/block.sites files: {e}"),
         ),
     }
 

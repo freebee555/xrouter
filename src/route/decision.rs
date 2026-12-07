@@ -36,7 +36,7 @@ pub fn route_pool_key(host_port: &str, decision: &RouteDecision) -> String {
 }
 
 /// Shared routing policy for TCP/HTTP tunnels, SOCKS5 UDP associations, TPROXY, and DNS:
-/// explicit direct/proxy > custom ruleSets > alwaysProxy > learned stats.
+/// explicit block/direct/proxy > custom ruleSets > built-in private IP & local domain > alwaysProxy > learned stats.
 #[allow(clippy::too_many_arguments)]
 pub fn decide_initial_route(
     url: Option<&Url>,
@@ -50,6 +50,13 @@ pub fn decide_initial_route(
 ) -> RouteDecision {
     if let Some(vc) = site_info {
         if !site_stat.is_always_direct_sentinel(vc) {
+            if vc.always_block() {
+                return RouteDecision {
+                    mode: RouteMode::Block,
+                    reason: "user-block".into(),
+                    proxy_name: String::new(),
+                };
+            }
             if vc.always_direct() {
                 return RouteDecision {
                     mode: RouteMode::Direct,
@@ -95,6 +102,21 @@ pub fn decide_initial_route(
                     proxy_name: act.0,
                 };
             }
+        }
+
+        if crate::url::host_is_ip(&u.host).1 {
+            return RouteDecision {
+                mode: RouteMode::Direct,
+                reason: "private-ip".into(),
+                proxy_name: String::new(),
+            };
+        }
+        if crate::url::is_local_or_private_domain(&u.host) {
+            return RouteDecision {
+                mode: RouteMode::Direct,
+                reason: "local-domain".into(),
+                proxy_name: String::new(),
+            };
         }
     }
 

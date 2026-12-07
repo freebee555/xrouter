@@ -1257,6 +1257,7 @@ mod tests {
         cfg.stat_file.clear();
         cfg.direct_file.clear();
         cfg.proxy_file.clear();
+        cfg.block_file.clear();
         cfg.fault_file.clear();
         cfg.udp_allowed_port.restrict = true;
         cfg.udp_allowed_port.ports.insert(443);
@@ -1294,6 +1295,7 @@ mod tests {
         cfg.stat_file.clear();
         cfg.direct_file.clear();
         cfg.proxy_file.clear();
+        cfg.block_file.clear();
         cfg.fault_file.clear();
         let state = AppState::build(cfg).unwrap();
 

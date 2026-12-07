@@ -13,7 +13,7 @@ Current version: V1.3 (`1.3.0`)
 - **SOCKS5 / HTTP CONNECT upstreams** — supports both SOCKS5 and lightweight HTTP CONNECT parent proxies (with optional username/password auth), automatic failover, and per-ruleset named nodes (`proxy` / `proxy1` / `proxy2`)
 - **Adaptive smart routing** — learns domain reachability automatically, switches dynamically between direct and upstream routes, and supports staggered `raceDelay` connection racing and live timeout calibration
 - **PAC auto-generation** — domains verified as reachable directly are automatically added to PAC output
-- **Built-in domain lists** — pre-populated local/regional direct domain lists
+- **Built-in private network bypasses** — built-in direct shortcuts for private/loopback IPs and `.local`/`.lan` local hostnames, with all public rules controlled by `config.json` and `*.sites`
 - **Client authentication** — IPv4/IPv6 CIDR allowlists and Basic/Digest username/password auth across HTTP and SOCKS5
 - **Custom ruleset engine** — supports local and remote sing-box JSON and SRS binary rulesets (`direct` / `proxy` / `proxy1..N` / `block`) with non-blocking reload
 - **Embedded Web Dashboard** — compiled directly into the single `xrouter` binary with zero external assets, providing live traffic & ruleset counters, runtime health metrics, persistent fault summaries (`faults.json`), read-only route diagnosis, live event logs, and 1-click rule overrides
@@ -144,20 +144,21 @@ The Web UI is embedded directly into the single `xrouter` binary with zero exter
    ```
    This installs `/usr/local/bin/xrouter`, initializes `/etc/xrouter/rc` with a generated `webAuth` password, and enables `xrouter.service` (`systemctl reload xrouter` reloads rules via `SIGHUP` without dropping connections).
 
-## Manual direct/force-proxy lists
+## Manual direct / proxy / block site lists (`.sites`)
 
-Place `direct.sites` and `proxy.sites` files in the config directory (auto-reloaded every 5s and on Unix `SIGHUP`).
+Place `direct.sites`, `proxy.sites`, and `block.sites` files in the config directory (auto-reloaded every 5s and on Unix `SIGHUP`).
 
-One domain or IP per line:
+One entry per line (domain, IP, or IPv4/IPv6 CIDR):
 
 - `example.com` matches `*.example.com`
 - `com.hk`, `edu.cn` are handled as registered second-level domains
 - `sub.example.com` or exact IP matches exact entry
+- CIDR ranges such as `10.20.0.0/16` or `2408:8000::/20` match any IP in range
 
 ## How it works
 
 1. Client request arrives at xRouter
-2. xRouter checks manual overrides (`direct.sites`/`proxy.sites`), custom rulesets in `config.json`, global policy, and learned statistics (zero hardcoded domain or IP lists in code)
+2. xRouter checks manual overrides (`block.sites`/`direct.sites`/`proxy.sites`), custom rulesets in `config.json`, built-in private IP & `.local`/`.lan` direct shortcuts, `alwaysProxy`, and learned statistics (no hardcoded public domain lists in binary)
 3. Known reachable directly → connect straight to the target
 4. Known unreachable directly → route through upstream parent proxy
 5. Unknown → probe direct first (or race via `raceDelay`), falling back to parent proxy on failure and recording temporary status
@@ -203,7 +204,7 @@ Enable the `"dns"` module in `config.json` to run a dual-protocol (**UDP + TCP**
 ```
 
 - **Upstream protocols, per-server `detour`, and query strategy**: Supports `https://` (DoH), `tls://` (DoT), `tcp://`, and `udp://` with optional `sni`/`serverName`, `bootstrap` resolvers, per-server `detour` (`"direct"`, `"proxy"`, a named proxy such as `"proxy1"`, or `"follow"` to follow the matched rule's named proxy), and per-server IP family `strategy` (`"ipv4_only"`, `"ipv6_only"`, `"prefer_ipv4"`, `"prefer_ipv6"`, or top-level `dns.strategy` default).
-- **Strict anti-DNS-leak routing**: Shares routing evaluation (`direct`, `blocked`, `ruleSet`, `alwaysProxy`) with the proxy core. Proxied domains only query `servers.proxy` -> `servers.default`, **never fall back to `servers.direct` or `/etc/resolv.conf`**, strip EDNS Client Subnet (ECS) on proxy queries, and return `SERVFAIL` on upstream failure.
+- **Strict anti-DNS-leak routing**: Shares routing evaluation (`direct`, `proxy`, `block`, `ruleSet`, private/local bypass, `alwaysProxy`) with the proxy core. Proxied domains only query `servers.proxy` -> `servers.default`, **never fall back to `servers.direct` or `/etc/resolv.conf`**, strip EDNS Client Subnet (ECS) on proxy queries, and return `SERVFAIL` on upstream failure.
 - **DNS cache**: Built-in LRU cache with Singleflight request coalescing, automatic remaining-TTL rewrite, positive/negative caching, `serveStale`, and automatic invalidation on rule reloads or Web UI overrides.
 
 ## Tech stack

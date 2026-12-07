@@ -141,6 +141,8 @@ pub struct JsonStorage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fault_file: Option<String>,
 }
 
@@ -689,6 +691,14 @@ pub fn parse_json_config_str(content: &str, cfg: &mut Config, cmd_has_listen: bo
             cfg.proxy_file = p;
         }
     }
+    if let Some(ref s) = jc.storage.block_file {
+        if !s.trim().is_empty() {
+            let p = expand_tilde(s.trim());
+            is_file_exists(&p)
+                .map_err(|e| CowError::Config(format!("storage.blockFile: {e}")))?;
+            cfg.block_file = p;
+        }
+    }
     if let Some(ref s) = jc.storage.fault_file {
         if !s.trim().is_empty() {
             cfg.fault_file = expand_tilde(s.trim());
@@ -1052,6 +1062,11 @@ pub fn config_to_json_string(cfg: &Config) -> Result<String> {
         } else {
             None
         },
+        block_file: if cfg.block_file != defaults.block_file {
+            Some(cfg.block_file.clone())
+        } else {
+            None
+        },
         fault_file: if cfg.fault_file != defaults.fault_file {
             Some(cfg.fault_file.clone())
         } else {
@@ -1251,6 +1266,7 @@ mod tests {
         assert_eq!(c.core, 4);
         assert!(c.direct_file.ends_with("direct.sites"));
         assert!(c.proxy_file.ends_with("proxy.sites"));
+        assert!(c.block_file.ends_with("block.sites"));
 
         // Unknown fields (including legacy storage.blockedFile) must be rejected
         let mut dummy = Config::default();

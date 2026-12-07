@@ -66,6 +66,8 @@ pub struct WebStatusResponse {
     pub user_direct: Vec<String>,
     #[serde(rename = "userProxy")]
     pub user_proxy: Vec<String>,
+    #[serde(rename = "userBlock")]
+    pub user_block: Vec<String>,
     #[serde(rename = "ruleSets")]
     pub rule_sets: Vec<RuleSetStatus>,
     #[serde(rename = "statsSummary")]
@@ -116,9 +118,11 @@ pub fn is_loopback_listen(addr: &str) -> bool {
 
 pub fn build_web_status(state: &AppState) -> WebStatusResponse {
     let listen_addrs: Vec<String> = state.config.listens.iter().map(|l| l.label()).collect();
-    let (user_direct, user_proxy) = state
-        .site_stat
-        .get_user_rule_lists(&state.config.direct_file, &state.config.proxy_file);
+    let (user_direct, user_proxy, user_block) = state.site_stat.get_user_rule_lists(
+        &state.config.direct_file,
+        &state.config.proxy_file,
+        &state.config.block_file,
+    );
     let faults = state.faults.list("");
     let runtime = state.health.snapshot(faults.len());
 
@@ -126,6 +130,7 @@ pub fn build_web_status(state: &AppState) -> WebStatusResponse {
     config_files.insert("rcFile", state.config.rc_file.clone());
     config_files.insert("directFile", state.config.direct_file.clone());
     config_files.insert("proxyFile", state.config.proxy_file.clone());
+    config_files.insert("blockFile", state.config.block_file.clone());
     config_files.insert("statFile", state.config.stat_file.clone());
     config_files.insert("faultFile", state.config.fault_file.clone());
 
@@ -145,6 +150,7 @@ pub fn build_web_status(state: &AppState) -> WebStatusResponse {
         temp_proxy: state.site_stat.get_temp_proxy_list(),
         user_direct,
         user_proxy,
+        user_block,
         rule_sets: state.rules.statuses(),
         stats_summary: state.site_stat.get_stats_summary(),
         traffic: state.traffic.snapshot(),
@@ -472,6 +478,7 @@ async fn handle_set_rule(
         &req.action,
         &state.config.direct_file,
         &state.config.proxy_file,
+        &state.config.block_file,
     ) {
         Ok(site) => {
             state.pac.update_direct_list(&state.site_stat);
@@ -864,6 +871,7 @@ mod tests {
             stat_file: String::new(),
             direct_file: String::new(),
             proxy_file: String::new(),
+            block_file: String::new(),
             fault_file: String::new(),
             web_auth: "admin:s3cr3t".to_string(),
             web_session_ttl: Duration::from_secs(7 * 86_400),

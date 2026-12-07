@@ -66,6 +66,8 @@
   .btn-blue:hover { background: #bfdbfe; }
   .btn-red { background: var(--red-bg); color: var(--red); border-color: #fecaca; }
   .btn-red:hover { background: #fecaca; }
+  .btn-block { background: #fae8ff; color: #a21caf; border-color: #f0abfc; }
+  .btn-block:hover { background: #f5d0fe; }
   .btn-sm { padding: 3px 8px; font-size: 12px; }
   .grid {
     display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
@@ -127,7 +129,8 @@
   .act-temp-proxy { background: var(--amber-bg); color: var(--amber); }
   .act-block { background: #fae8ff; color: #a21caf; }
   .act-failed { background: var(--red-bg); color: var(--red); }
-  .rules-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; }
+  .rules-cols { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+  @media (max-width: 900px) { .rules-cols { grid-template-columns: 1fr; } }
   .rule-row {
     display: flex; justify-content: space-between; align-items: center; gap: 8px;
     padding: 6px 8px; border-bottom: 1px solid var(--border);
@@ -221,7 +224,7 @@
 
     <div class="card">
       <h2>分流与学习统计 <button id="clearTempBtn" class="btn-sm">清空临时代理</button></h2>
-      <div class="kv"><span>手工直连 / 手工代理</span><span id="userStatsVal" class="mono">0 / 0</span></div>
+      <div class="kv"><span>手工直连 / 代理 / 屏蔽</span><span id="userStatsVal" class="mono">0 / 0 / 0</span></div>
       <div class="kv"><span>自动学习直连 / 代理</span><span id="learnedStatsVal" class="mono">0 / 0</span></div>
       <div class="kv"><span>当前临时代理 (2m冷却)</span><span id="tempStatVal" class="mono">0</span></div>
       <div class="kv"><span>统计域名总数</span><span id="totalStatVal" class="mono">0</span></div>
@@ -247,9 +250,10 @@
 
   <div class="override-bar">
     <strong>快速纠偏：</strong>
-    <input type="text" id="manualSite" placeholder="输入域名或 URL，例如 example.com 或 https://sub.site.com/path">
+    <input type="text" id="manualSite" placeholder="输入域名、IP/CIDR 或 URL，例如 example.com 或 10.0.0.0/8">
     <button class="btn-green" id="forceDirectBtn">强制直连</button>
     <button class="btn-blue" id="forceProxyBtn">强制代理</button>
+    <button class="btn-block" id="forceBlockBtn">强制屏蔽</button>
     <button class="btn-red" id="forceResetBtn">恢复自动</button>
   </div>
 
@@ -329,6 +333,10 @@
       <div>
         <h3 style="margin:0 0 8px">强制代理 (<span id="proxyRuleFile" class="mono muted"></span>)</h3>
         <div id="proxyRulesBox"></div>
+      </div>
+      <div>
+        <h3 style="margin:0 0 8px">强制屏蔽 (<span id="blockRuleFile" class="mono muted"></span>)</h3>
+        <div id="blockRulesBox"></div>
       </div>
     </div>
   </div>
@@ -525,7 +533,7 @@
   async function applyRule(site, action) {
     try {
       const res = await apiPost('/api/rule', { site, action });
-      const msgMap = { direct: '已设为强制直连', proxy: '已设为强制代理', reset: '已恢复自动学习' };
+      const msgMap = { direct: '已设为强制直连', proxy: '已设为强制代理', block: '已设为强制屏蔽', reset: '已恢复自动学习' };
       showToast((res.site || site) + ' ' + (msgMap[action] || '已更新'));
       await refreshAll();
     } catch (e) {
@@ -690,7 +698,7 @@
     }
 
     const sum = st.statsSummary || {};
-    $('userStatsVal').textContent = (sum.userDirect || 0) + ' / ' + (sum.userProxy || 0);
+    $('userStatsVal').textContent = (sum.userDirect || 0) + ' / ' + (sum.userProxy || 0) + ' / ' + (sum.userBlock || 0);
     $('learnedStatsVal').textContent = (sum.learnedDirect || 0) + ' / ' + (sum.learnedProxy || 0);
     $('tempStatVal').textContent = String((st.tempProxy || []).length);
     $('totalStatVal').textContent = String(sum.totalHosts || 0);
@@ -720,6 +728,8 @@
         c4.appendChild(makeBtn('永久代理', 'btn-blue', () => applyRule(item.host, 'proxy')));
         c4.appendChild(document.createTextNode(' '));
         c4.appendChild(makeBtn('永久直连', 'btn-green', () => applyRule(item.host, 'direct')));
+        c4.appendChild(document.createTextNode(' '));
+        c4.appendChild(makeBtn('永久屏蔽', 'btn-block', () => applyRule(item.host, 'block')));
         tr.append(c1, c2, c3, c4);
         tbody.appendChild(tr);
       });
@@ -727,12 +737,15 @@
 
     const ud = st.userDirect || [];
     const up = st.userProxy || [];
-    $('rulesCount').textContent = '(' + (ud.length + up.length) + ')';
+    const ub = st.userBlock || [];
+    $('rulesCount').textContent = '(' + (ud.length + up.length + ub.length) + ')';
     $('directRuleFile').textContent = (st.configFiles && st.configFiles.directFile) || '';
     $('proxyRuleFile').textContent = (st.configFiles && st.configFiles.proxyFile) || '';
+    $('blockRuleFile').textContent = (st.configFiles && st.configFiles.blockFile) || '';
 
     renderRuleList($('directRulesBox'), ud, 'direct');
     renderRuleList($('proxyRulesBox'), up, 'proxy');
+    renderRuleList($('blockRulesBox'), ub, 'block');
 
     const rsets = st.ruleSets || [];
     $('ruleSetsCount').textContent = '(' + rsets.length + ')';
@@ -797,10 +810,16 @@
       s.className = 'mono';
       s.textContent = site;
       const ops = document.createElement('span');
-      if (currentKind === 'direct') {
-        ops.appendChild(makeBtn('改走代理', 'btn-blue', () => applyRule(site, 'proxy')));
-      } else {
+      if (currentKind !== 'direct') {
         ops.appendChild(makeBtn('改走直连', 'btn-green', () => applyRule(site, 'direct')));
+      }
+      if (currentKind !== 'proxy') {
+        if (ops.childNodes.length) ops.appendChild(document.createTextNode(' '));
+        ops.appendChild(makeBtn('改走代理', 'btn-blue', () => applyRule(site, 'proxy')));
+      }
+      if (currentKind !== 'block') {
+        if (ops.childNodes.length) ops.appendChild(document.createTextNode(' '));
+        ops.appendChild(makeBtn('改屏蔽', 'btn-block', () => applyRule(site, 'block')));
       }
       ops.appendChild(document.createTextNode(' '));
       ops.appendChild(makeBtn('删除', 'btn-red', () => applyRule(site, 'reset')));
@@ -852,6 +871,8 @@
       tdOps.appendChild(makeBtn('直连', 'btn-green', () => applyRule(target, 'direct')));
       tdOps.appendChild(document.createTextNode(' '));
       tdOps.appendChild(makeBtn('代理', 'btn-blue', () => applyRule(target, 'proxy')));
+      tdOps.appendChild(document.createTextNode(' '));
+      tdOps.appendChild(makeBtn('屏蔽', 'btn-block', () => applyRule(target, 'block')));
       tdOps.appendChild(document.createTextNode(' '));
       tdOps.appendChild(makeBtn('重置', '', () => applyRule(target, 'reset')));
 
@@ -1040,11 +1061,12 @@
 
   const manualAction = (act) => {
     const val = $('manualSite').value.trim();
-    if (!val) { showToast('请先输入域名或 URL', true); return; }
+    if (!val) { showToast('请先输入域名、IP/CIDR 或 URL', true); return; }
     applyRule(val, act).then(() => { $('manualSite').value = ''; });
   };
   $('forceDirectBtn').addEventListener('click', () => manualAction('direct'));
   $('forceProxyBtn').addEventListener('click', () => manualAction('proxy'));
+  $('forceBlockBtn').addEventListener('click', () => manualAction('block'));
   $('forceResetBtn').addEventListener('click', () => manualAction('reset'));
 
   function syncTimer() {

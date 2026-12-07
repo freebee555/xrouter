@@ -73,6 +73,7 @@ async fn test_web_auth_csrf_status_rule_diagnose_and_faults() {
     let dir = temp_dir("web");
     let direct_file = dir.join("direct.sites");
     let proxy_file = dir.join("proxy.sites");
+    let block_file = dir.join("block.sites");
     let fault_file = dir.join("faults.json");
 
     let cfg = Config {
@@ -80,6 +81,7 @@ async fn test_web_auth_csrf_status_rule_diagnose_and_faults() {
         stat_file: String::new(),
         direct_file: direct_file.to_string_lossy().into_owned(),
         proxy_file: proxy_file.to_string_lossy().into_owned(),
+        block_file: block_file.to_string_lossy().into_owned(),
         fault_file: fault_file.to_string_lossy().into_owned(),
         web_auth: "admin:s3cr3t".to_string(),
         listens: vec![ListenConfig::Http {
@@ -203,6 +205,8 @@ async fn test_web_auth_csrf_status_rule_diagnose_and_faults() {
     assert!(status_json["statsSummary"].is_object());
     assert!(status_json["configFiles"]["directFile"].is_string());
     assert!(status_json["configFiles"]["proxyFile"].is_string());
+    assert!(status_json["configFiles"]["blockFile"].is_string());
+    assert!(status_json["userBlock"].is_array());
     assert_eq!(status_json["faults"].as_array().unwrap().len(), 1);
     assert_eq!(status_json["tempProxy"].as_array().unwrap().len(), 1);
 
@@ -240,6 +244,41 @@ async fn test_web_auth_csrf_status_rule_diagnose_and_faults() {
     assert_eq!(code, 200);
     let proxy_txt = std::fs::read_to_string(&proxy_file).unwrap();
     assert!(proxy_txt.contains("example.org"));
+
+    let (code, _) = post_json(
+        &client,
+        &format!("{base}/api/rule"),
+        &auth_hdr,
+        serde_json::json!({"site": "10.20.0.0/16", "action": "block"}),
+    )
+    .await;
+    assert_eq!(code, 200);
+    let block_txt = std::fs::read_to_string(&block_file).unwrap();
+    assert!(block_txt.contains("10.20.0.0/16"));
+
+    let (code, diag_cidr) = get_json(
+        &client,
+        &format!("{base}/api/diagnose?target=10.20.5.6:443"),
+        &auth_hdr,
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(diag_cidr["action"], "block");
+    assert_eq!(diag_cidr["reason"], "user-block");
+
+    let (code, status_blk) = get_json(&client, &format!("{base}/api/status"), &auth_hdr).await;
+    assert_eq!(code, 200);
+    assert_eq!(status_blk["statsSummary"]["userBlock"], 1);
+    assert_eq!(status_blk["userBlock"][0], "10.20.0.0/16");
+
+    let (code, _) = post_json(
+        &client,
+        &format!("{base}/api/rule"),
+        &auth_hdr,
+        serde_json::json!({"site": "10.20.0.0/16", "action": "reset"}),
+    )
+    .await;
+    assert_eq!(code, 200);
 
     let (code, _) = post_json(
         &client,

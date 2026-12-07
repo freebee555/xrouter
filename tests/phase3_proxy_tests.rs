@@ -37,6 +37,7 @@ async fn test_http_post_not_retried_on_server_eof_via_duplex() {
         stat_file: String::new(),
         direct_file: String::new(),
         proxy_file: String::new(),
+        block_file: String::new(),
         fault_file: String::new(),
         ..Config::default()
     };
@@ -87,6 +88,7 @@ async fn test_http_get_and_pac_and_mixed_dispatch() {
         stat_file: String::new(),
         direct_file: String::new(),
         proxy_file: String::new(),
+        block_file: String::new(),
         fault_file: String::new(),
         listens: vec![ListenConfig::Mixed {
             addr: "127.0.0.1:7777".into(),
@@ -182,6 +184,7 @@ async fn test_socks5_auth_and_parent_proxy_chain() {
     up_cfg.stat_file.clear();
     up_cfg.direct_file.clear();
     up_cfg.proxy_file.clear();
+    up_cfg.block_file.clear();
     up_cfg.fault_file.clear();
     let up_state = AppState::build(up_cfg).unwrap();
     let up_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -197,12 +200,17 @@ async fn test_socks5_auth_and_parent_proxy_chain() {
         }
     });
 
-    // Downstream SOCKS5 server with alwaysProxy -> upstream SOCKS5
+    // Downstream SOCKS5 server with proxy.sites overriding private-ip for 127.0.0.1 -> upstream SOCKS5
+    let chain_dir = std::env::temp_dir().join(format!("xrouter_p3_chain_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&chain_dir);
+    let chain_proxy_file = chain_dir.join("proxy.sites");
+    std::fs::write(&chain_proxy_file, "127.0.0.1\n").unwrap();
     let mut dn_cfg = Config {
         always_proxy: true,
         stat_file: String::new(),
         direct_file: String::new(),
-        proxy_file: String::new(),
+        proxy_file: chain_proxy_file.to_string_lossy().into_owned(),
+        block_file: String::new(),
         fault_file: String::new(),
         parents: vec![ParentProxyConfig {
             name: String::new(),
@@ -250,15 +258,26 @@ async fn test_socks5_auth_and_parent_proxy_chain() {
     let mut echo = [0u8; 4];
     cli.read_exact(&mut echo).await.unwrap();
     assert_eq!(&echo, b"ping");
+    assert!(
+        up_state.traffic.snapshot().direct_tx_bytes >= 4,
+        "upstream proxy must have forwarded the chained connection"
+    );
+    let _ = std::fs::remove_dir_all(&chain_dir);
 }
 
 #[test]
 fn test_route_decision_priority_and_pool_key_isolation() {
+    let dir = std::env::temp_dir().join(format!("xrouter_p3_prio_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let block_file = dir.join("block.sites");
+    std::fs::write(&block_file, "ads.blocked.example\n203.0.113.0/24\n").unwrap();
+
     let cfg = Config {
         always_proxy: false,
         stat_file: String::new(),
         direct_file: String::new(),
         proxy_file: String::new(),
+        block_file: block_file.to_string_lossy().into_owned(),
         fault_file: String::new(),
         ..Config::default()
     };
@@ -291,4 +310,75 @@ fn test_route_decision_priority_and_pool_key_isolation() {
     );
     assert_eq!(d2.mode, RouteMode::ProxyOnly);
     assert_eq!(route_pool_key("example.com:443", &d2), "example.com:443|proxy");
+
+    // Private IPs and .local/.lan local domains bypass alwaysProxy -> Direct
+    for (host, want_reason) in [
+        ("http://192.168.1.1:80", "private-ip"),
+        ("https://10.0.0.5:443", "private-ip"),
+        ("http://[::1]:8080", "private-ip"),
+        ("http://[fe80::1]:80", "private-ip"),
+        ("http://printer.local:631", "local-domain"),
+        ("http://router.lan:80", "local-domain"),
+        ("http://localhost:3000", "local-domain"),
+        ("http://nas:5000", "local-domain"),
+    ] {
+        let lu = parse_request_uri(host).unwrap();
+        let lvc = state.site_stat.get_visit_cnt(&lu, true);
+        let ld = decide_initial_route(
+            Some(&lu),
+            Some(&lvc),
+            &state.site_stat,
+            &state.rules,
+            true,
+            true,
+            "tcp",
+            true,
+        );
+        assert_eq!(ld.mode, RouteMode::Direct, "host={host}");
+        assert_eq!(ld.reason, want_reason, "host={host}");
+    }
+
+    // Public IPv6 literal must NOT be misclassified as a dotless local domain
+    let pub_v6 = parse_request_uri("https://[2606:4700:4700::1111]:443").unwrap();
+    let pv6_vc = state.site_stat.peek_visit_cnt(Some(&pub_v6), true);
+    let pv6_d = decide_initial_route(
+        Some(&pub_v6),
+        Some(&pv6_vc),
+        &state.site_stat,
+        &state.rules,
+        true,
+        true,
+        "tcp",
+        true,
+    );
+    assert_eq!(pv6_d.mode, RouteMode::ProxyOnly);
+
+    // block.sites exact host, SLD subdomain, and CIDR block even when alwaysProxy is true or without parent proxy
+    std::fs::write(&block_file, "blocked.example\nexact.only.org\n203.0.113.0/24\n").unwrap();
+    state
+        .site_stat
+        .reload_user_lists(&state.config.direct_file, &state.config.proxy_file, &state.config.block_file)
+        .unwrap();
+    for tgt in [
+        "https://sub.blocked.example:443",
+        "https://exact.only.org:443",
+        "https://203.0.113.42:443",
+    ] {
+        let bu = parse_request_uri(tgt).unwrap();
+        let bvc = state.site_stat.get_visit_cnt(&bu, false);
+        let bd = decide_initial_route(
+            Some(&bu),
+            Some(&bvc),
+            &state.site_stat,
+            &state.rules,
+            true,
+            false,
+            "tcp",
+            true,
+        );
+        assert_eq!(bd.mode, RouteMode::Block, "tgt={tgt}");
+        assert_eq!(bd.reason, "user-block", "tgt={tgt}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

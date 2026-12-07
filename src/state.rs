@@ -80,10 +80,11 @@ impl AppState {
     }
 
     pub fn reload_rules(&self) {
-        if let Err(e) = self
-            .site_stat
-            .reload_user_lists(&self.config.direct_file, &self.config.proxy_file)
-        {
+        if let Err(e) = self.site_stat.reload_user_lists(
+            &self.config.direct_file,
+            &self.config.proxy_file,
+            &self.config.block_file,
+        ) {
             tracing::error!("aborting reload_user_lists, preserving existing manual rules: {e}");
         }
         if self.rules.reload_local() {
@@ -92,7 +93,7 @@ impl AppState {
         self.pac.update_direct_list(&self.site_stat);
         self.dns.clear_cache();
         self.conn_pool.close_all();
-        tracing::info!("reloaded direct.sites/proxy.sites rules");
+        tracing::info!("reloaded direct.sites/proxy.sites/block.sites rules");
     }
 
     pub fn reset_network_state(&self) {

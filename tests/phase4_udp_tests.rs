@@ -19,6 +19,7 @@ fn base_config() -> Config {
         fault_file: String::new(),
         direct_file: String::new(),
         proxy_file: String::new(),
+        block_file: String::new(),
         dial_timeout: Duration::from_secs(2),
         read_timeout: Duration::from_secs(2),
         ..Config::default()
