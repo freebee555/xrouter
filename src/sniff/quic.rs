@@ -88,26 +88,119 @@ fn hkdf_expand_label_sha256(secret: &[u8], label: &str, context: &[u8], out_len:
     hkdf_expand_sha256(secret, &hkdf_label, out_len)
 }
 
+pub const MAX_QUIC_CRYPTO_SPAN: usize = 16384;
+const MAX_QUIC_TOTAL_CHUNK_BYTES: usize = MAX_QUIC_CRYPTO_SPAN * 2;
+
+type QuicCryptoChunk = (usize, Vec<u8>);
+type QuicInitialCrypto = (Vec<u8>, Vec<QuicCryptoChunk>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuicSniffResult {
+    Found(String),
+    NeedMore,
+    NotFound,
+}
+
+#[derive(Debug, Default)]
+pub struct QuicInitialReassembler {
+    dcid: Option<Vec<u8>>,
+    chunks: Vec<(usize, Vec<u8>)>,
+    total_chunk_bytes: usize,
+}
+
+impl QuicInitialReassembler {
+    /// Feeds a UDP payload (possibly carrying a single or coalesced QUIC Initial fragment).
+    pub fn feed(&mut self, pkt: &[u8]) -> QuicSniffResult {
+        match extract_quic_initial_crypto_chunks(pkt) {
+            None => {
+                if self.chunks.is_empty() {
+                    return QuicSniffResult::NotFound;
+                }
+                return QuicSniffResult::NeedMore;
+            }
+            Some((dcid, new_chunks)) => {
+                if let Some(ref expected) = self.dcid {
+                    if *expected != dcid {
+                        return if self.chunks.is_empty() {
+                            QuicSniffResult::NotFound
+                        } else {
+                            QuicSniffResult::NeedMore
+                        };
+                    }
+                } else {
+                    self.dcid = Some(dcid);
+                }
+                for (off, data) in new_chunks {
+                    if data.is_empty() || off + data.len() > MAX_QUIC_CRYPTO_SPAN {
+                        continue;
+                    }
+                    if self.chunks.iter().any(|(o, d)| *o == off && *d == data) {
+                        continue;
+                    }
+                    if self.total_chunk_bytes + data.len() <= MAX_QUIC_TOTAL_CHUNK_BYTES {
+                        self.total_chunk_bytes += data.len();
+                        self.chunks.push((off, data));
+                    }
+                }
+            }
+        }
+
+        let Some(crypto_data) = assemble_contiguous_prefix(&self.chunks) else {
+            return QuicSniffResult::NeedMore;
+        };
+        if let Some(sni) = extract_tls_handshake_sni(&crypto_data) {
+            return QuicSniffResult::Found(sni);
+        }
+        if tls_handshake_client_hello_need_more(&crypto_data) {
+            QuicSniffResult::NeedMore
+        } else {
+            QuicSniffResult::NotFound
+        }
+    }
+}
+
 /// Decrypts RFC 9001 (QUIC v1) or RFC 9369 (QUIC v2) Initial packets and extracts ClientHello SNI.
 pub fn extract_quic_initial_sni(pkt: &[u8]) -> Option<String> {
+    let mut r = QuicInitialReassembler::default();
+    match r.feed(pkt) {
+        QuicSniffResult::Found(h) => Some(h),
+        _ => None,
+    }
+}
+
+fn extract_quic_initial_crypto_chunks(pkt: &[u8]) -> Option<QuicInitialCrypto> {
     let mut rem = pkt;
+    let mut dcid_out: Option<Vec<u8>> = None;
+    let mut all_chunks: Vec<(usize, Vec<u8>)> = Vec::new();
     for _ in 0..4 {
         if rem.len() < 20 {
             break;
         }
-        let (host, consumed) = parse_single_quic_initial_sni(rem);
-        if let Some(h) = host {
-            return Some(h);
+        let (parsed, consumed) = parse_single_quic_initial_crypto(rem);
+        if let Some((dcid, chunks)) = parsed {
+            match dcid_out {
+                Some(ref exp) if *exp != dcid => {}
+                _ => {
+                    if dcid_out.is_none() {
+                        dcid_out = Some(dcid);
+                    }
+                    all_chunks.extend(chunks);
+                }
+            }
         }
         if consumed == 0 || consumed >= rem.len() {
             break;
         }
         rem = &rem[consumed..];
     }
-    None
+    if all_chunks.is_empty() {
+        None
+    } else {
+        dcid_out.map(|d| (d, all_chunks))
+    }
 }
 
-fn parse_single_quic_initial_sni(pkt: &[u8]) -> (Option<String>, usize) {
+fn parse_single_quic_initial_crypto(pkt: &[u8]) -> (Option<QuicInitialCrypto>, usize) {
     if pkt.len() < 20 || (pkt[0] & 0xC0) != 0xC0 {
         return (None, 0);
     }
@@ -222,15 +315,16 @@ fn parse_single_quic_initial_sni(pkt: &[u8]) -> (Option<String>, usize) {
         return (None, pkt_end);
     };
 
-    let Some(crypto_data) = reassemble_quic_crypto_frames(&plain) else {
-        return (None, pkt_end);
-    };
-    (extract_tls_handshake_sni(&crypto_data), pkt_end)
+    let chunks = extract_crypto_frames_from_plaintext(&plain);
+    if chunks.is_empty() {
+        (None, pkt_end)
+    } else {
+        (Some((dcid.to_vec(), chunks)), pkt_end)
+    }
 }
 
-fn reassemble_quic_crypto_frames(plain: &[u8]) -> Option<Vec<u8>> {
-    const MAX_CRYPTO_SPAN: usize = 16384;
-    let mut chunks: Vec<(usize, &[u8])> = Vec::new();
+fn extract_crypto_frames_from_plaintext(plain: &[u8]) -> Vec<(usize, Vec<u8>)> {
+    let mut chunks: Vec<(usize, Vec<u8>)> = Vec::new();
     let mut pos = 0usize;
 
     while pos < plain.len() {
@@ -261,29 +355,33 @@ fn reassemble_quic_crypto_frames(plain: &[u8]) -> Option<Vec<u8>> {
                 pos += n2;
                 let off = off as usize;
                 let clen = clen as usize;
-                if off > MAX_CRYPTO_SPAN || clen > MAX_CRYPTO_SPAN || off + clen > MAX_CRYPTO_SPAN {
+                if off > MAX_QUIC_CRYPTO_SPAN
+                    || clen > MAX_QUIC_CRYPTO_SPAN
+                    || off + clen > MAX_QUIC_CRYPTO_SPAN
+                {
                     pos += clen;
                     continue;
                 }
-                chunks.push((off, &plain[pos..pos + clen]));
+                chunks.push((off, plain[pos..pos + clen].to_vec()));
                 pos += clen;
             }
             _ => pos = plain.len(),
         }
     }
+    chunks
+}
 
+fn assemble_contiguous_prefix(chunks: &[(usize, Vec<u8>)]) -> Option<Vec<u8>> {
     if chunks.is_empty() {
         return None;
     }
-    if chunks.len() == 1 && chunks[0].0 == 0 {
-        return Some(chunks[0].1.to_vec());
-    }
-    chunks.sort_by_key(|c| c.0);
-    if chunks[0].0 != 0 {
+    let mut refs: Vec<(usize, &[u8])> = chunks.iter().map(|(o, d)| (*o, d.as_slice())).collect();
+    refs.sort_by_key(|c| c.0);
+    if refs[0].0 != 0 {
         return None;
     }
     let mut assembled = Vec::with_capacity(512);
-    for (offset, data) in chunks {
+    for (offset, data) in refs {
         if offset > assembled.len() {
             break;
         }
@@ -297,6 +395,17 @@ fn reassemble_quic_crypto_frames(plain: &[u8]) -> Option<Vec<u8>> {
     } else {
         Some(assembled)
     }
+}
+
+fn tls_handshake_client_hello_need_more(crypto: &[u8]) -> bool {
+    if crypto.is_empty() || crypto[0] != 0x01 {
+        return false;
+    }
+    if crypto.len() < 4 {
+        return true;
+    }
+    let hs_len = ((crypto[1] as usize) << 16) | ((crypto[2] as usize) << 8) | (crypto[3] as usize);
+    hs_len > 0 && hs_len <= MAX_QUIC_CRYPTO_SPAN && crypto.len() < 4 + hs_len
 }
 
 fn skip_quic_ack_frame(b: &[u8], has_ecn: bool) -> Option<usize> {
@@ -328,43 +437,24 @@ fn skip_quic_ack_frame(b: &[u8], has_ecn: bool) -> Option<usize> {
 }
 
 #[cfg(test)]
-pub fn build_test_quic_initial_packet(version: u32, dcid: &[u8], sni: &str) -> Vec<u8> {
-    let mut ext = Vec::new();
-    let sni_bytes = sni.as_bytes();
-    let list_len = 1 + 2 + sni_bytes.len();
-    let sni_ext_len = 2 + list_len;
-    ext.extend_from_slice(&0x0000u16.to_be_bytes());
-    ext.extend_from_slice(&(sni_ext_len as u16).to_be_bytes());
-    ext.extend_from_slice(&(list_len as u16).to_be_bytes());
-    ext.push(0x00);
-    ext.extend_from_slice(&(sni_bytes.len() as u16).to_be_bytes());
-    ext.extend_from_slice(sni_bytes);
+fn encode_test_varint2(v: usize, out: &mut Vec<u8>) {
+    out.push(0x40 | ((v >> 8) as u8 & 0x3f));
+    out.push((v & 0xff) as u8);
+}
 
-    let mut body = Vec::new();
-    body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2 legacy
-    body.extend_from_slice(&[0u8; 32]); // random
-    body.push(0); // session id len
-    body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]); // cipher suites
-    body.extend_from_slice(&[0x01, 0x00]); // compression
-    body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
-    body.extend_from_slice(&ext);
-
-    let mut hs = Vec::new();
-    hs.push(0x01);
-    let blen = body.len();
-    hs.push(((blen >> 16) & 0xff) as u8);
-    hs.push(((blen >> 8) & 0xff) as u8);
-    hs.push((blen & 0xff) as u8);
-    hs.extend_from_slice(&body);
-
+#[cfg(test)]
+fn seal_test_quic_initial_crypto_chunk(
+    version: u32,
+    dcid: &[u8],
+    pn: u64,
+    crypto_offset: usize,
+    crypto_slice: &[u8],
+) -> Vec<u8> {
     let mut plain = Vec::new();
     plain.push(0x06); // CRYPTO frame
-    plain.push(0x00); // offset = 0
-    // encode length as 2-byte varint
-    let hlen = hs.len();
-    plain.push(0x40 | ((hlen >> 8) as u8 & 0x3f));
-    plain.push((hlen & 0xff) as u8);
-    plain.extend_from_slice(&hs);
+    encode_test_varint2(crypto_offset, &mut plain);
+    encode_test_varint2(crypto_slice.len(), &mut plain);
+    plain.extend_from_slice(crypto_slice);
     while plain.len() < 64 {
         plain.push(0x00);
     }
@@ -375,7 +465,6 @@ pub fn build_test_quic_initial_packet(version: u32, dcid: &[u8], sni: &str) -> V
     };
 
     let pn_len = 2usize;
-    let pn: u64 = 1;
     let first_byte = first_byte_type | ((pn_len as u8) - 1);
 
     let mut hdr = Vec::new();
@@ -386,8 +475,7 @@ pub fn build_test_quic_initial_packet(version: u32, dcid: &[u8], sni: &str) -> V
     hdr.push(0); // scid len
     hdr.push(0); // token len
     let payload_len = pn_len + plain.len() + 16;
-    hdr.push(0x40 | ((payload_len >> 8) as u8 & 0x3f));
-    hdr.push((payload_len & 0xff) as u8);
+    encode_test_varint2(payload_len, &mut hdr);
     let pn_offset = hdr.len();
     hdr.extend_from_slice(&(pn as u16).to_be_bytes());
 
@@ -432,6 +520,79 @@ pub fn build_test_quic_initial_packet(version: u32, dcid: &[u8], sni: &str) -> V
 }
 
 #[cfg(test)]
+pub fn build_test_quic_client_hello_bytes(sni: Option<&str>, key_share_pad_len: usize) -> Vec<u8> {
+    let mut ext = Vec::new();
+    if key_share_pad_len > 0 {
+        // Put large post-quantum key_share BEFORE server_name (like randomized Chrome ClientHello)
+        ext.extend_from_slice(&0x0033u16.to_be_bytes());
+        ext.extend_from_slice(&(key_share_pad_len as u16).to_be_bytes());
+        ext.resize(ext.len() + key_share_pad_len, 0xaa);
+    }
+    if let Some(host) = sni {
+        let sni_bytes = host.as_bytes();
+        let list_len = 1 + 2 + sni_bytes.len();
+        let sni_ext_len = 2 + list_len;
+        ext.extend_from_slice(&0x0000u16.to_be_bytes());
+        ext.extend_from_slice(&(sni_ext_len as u16).to_be_bytes());
+        ext.extend_from_slice(&(list_len as u16).to_be_bytes());
+        ext.push(0x00);
+        ext.extend_from_slice(&(sni_bytes.len() as u16).to_be_bytes());
+        ext.extend_from_slice(sni_bytes);
+    }
+
+    let mut body = Vec::new();
+    body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2 legacy
+    body.extend_from_slice(&[0u8; 32]); // random
+    body.push(0); // session id len
+    body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]); // cipher suites
+    body.extend_from_slice(&[0x01, 0x00]); // compression
+    body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+    body.extend_from_slice(&ext);
+
+    let mut hs = Vec::new();
+    hs.push(0x01);
+    let blen = body.len();
+    hs.push(((blen >> 16) & 0xff) as u8);
+    hs.push(((blen >> 8) & 0xff) as u8);
+    hs.push((blen & 0xff) as u8);
+    hs.extend_from_slice(&body);
+    hs
+}
+
+#[cfg(test)]
+pub fn build_test_quic_fragmented_packets(
+    version: u32,
+    dcid: &[u8],
+    sni: Option<&str>,
+    key_share_pad_len: usize,
+    chunk_size: usize,
+) -> Vec<Vec<u8>> {
+    let hs = build_test_quic_client_hello_bytes(sni, key_share_pad_len);
+    let mut packets = Vec::new();
+    let mut off = 0usize;
+    let mut pn = 0u64;
+    while off < hs.len() {
+        let end = (off + chunk_size).min(hs.len());
+        packets.push(seal_test_quic_initial_crypto_chunk(
+            version,
+            dcid,
+            pn,
+            off,
+            &hs[off..end],
+        ));
+        off = end;
+        pn += 1;
+    }
+    packets
+}
+
+#[cfg(test)]
+pub fn build_test_quic_initial_packet(version: u32, dcid: &[u8], sni: &str) -> Vec<u8> {
+    let hs = build_test_quic_client_hello_bytes(Some(sni), 0);
+    seal_test_quic_initial_crypto_chunk(version, dcid, 1, 0, &hs)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -451,5 +612,71 @@ mod tests {
             extract_quic_initial_sni(&pkt_v2),
             Some("v2.example.net".to_string())
         );
+    }
+
+    #[test]
+    fn test_quic_reassembler_fragmented_post_quantum_sni() {
+        let dcid = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let pkts = build_test_quic_fragmented_packets(
+            QUIC_VERSION_V1,
+            &dcid,
+            Some("www.google.com"),
+            1250,
+            1100,
+        );
+        assert_eq!(pkts.len(), 2);
+        // Single-packet extraction must fail on each fragment individually
+        assert_eq!(extract_quic_initial_sni(&pkts[0]), None);
+        assert_eq!(extract_quic_initial_sni(&pkts[1]), None);
+
+        // In-order reassembly (pkt0 -> pkt1)
+        let mut r1 = QuicInitialReassembler::default();
+        assert_eq!(r1.feed(&pkts[0]), QuicSniffResult::NeedMore);
+        assert_eq!(
+            r1.feed(&pkts[1]),
+            QuicSniffResult::Found("www.google.com".to_string())
+        );
+
+        // Out-of-order reassembly (pkt1 -> pkt0) + duplicate tolerance
+        let mut r2 = QuicInitialReassembler::default();
+        assert_eq!(r2.feed(&pkts[1]), QuicSniffResult::NeedMore);
+        assert_eq!(r2.feed(&pkts[1]), QuicSniffResult::NeedMore);
+        assert_eq!(
+            r2.feed(&pkts[0]),
+            QuicSniffResult::Found("www.google.com".to_string())
+        );
+
+        // 3-fragment split on QUIC v2
+        let pkts3 = build_test_quic_fragmented_packets(
+            QUIC_VERSION_V2,
+            &dcid,
+            Some("www.google.com"),
+            1300,
+            520,
+        );
+        assert_eq!(pkts3.len(), 3);
+        let mut r3 = QuicInitialReassembler::default();
+        assert_eq!(r3.feed(&pkts3[0]), QuicSniffResult::NeedMore);
+        assert_eq!(r3.feed(&pkts3[1]), QuicSniffResult::NeedMore);
+        assert_eq!(
+            r3.feed(&pkts3[2]),
+            QuicSniffResult::Found("www.google.com".to_string())
+        );
+
+        // Non-QUIC UDP returns NotFound immediately
+        let mut r_non = QuicInitialReassembler::default();
+        assert_eq!(r_non.feed(b"\x01\x02hello-udp"), QuicSniffResult::NotFound);
+
+        // Complete ClientHello without SNI returns NotFound after final fragment
+        let pkts_no_sni = build_test_quic_fragmented_packets(
+            QUIC_VERSION_V1,
+            &dcid,
+            None,
+            1250,
+            1100,
+        );
+        let mut r_none = QuicInitialReassembler::default();
+        assert_eq!(r_none.feed(&pkts_no_sni[0]), QuicSniffResult::NeedMore);
+        assert_eq!(r_none.feed(&pkts_no_sni[1]), QuicSniffResult::NotFound);
     }
 }

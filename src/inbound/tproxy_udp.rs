@@ -10,6 +10,7 @@ use parking_lot::Mutex;
 use tokio::io::AsyncReadExt;
 use tokio::net::UdpSocket;
 
+use crate::config::DEFAULT_TPROXY_SNIFF_TIMEOUT;
 use crate::error::{CowError, Result};
 use crate::inbound::socks5_udp::{
     encode_socks_udp_packet, parse_socks_udp_packet, unmap_sockaddr,
@@ -19,7 +20,7 @@ use crate::inbound::socks5_udp::{
 use crate::inbound::tproxy::is_tproxy_self_target;
 use crate::observability::events::RouteEvent;
 use crate::route::decision::{decide_initial_route, RouteMode};
-use crate::sniff::quic::extract_quic_initial_sni;
+use crate::sniff::quic::{QuicInitialReassembler, QuicSniffResult};
 use crate::state::AppState;
 use crate::upstream::socket::listen_outbound_udp;
 use crate::upstream::socks5::SocksUdpAssoc;
@@ -28,6 +29,8 @@ use crate::url::{host_to_domain, join_host_port, Url};
 pub const DEFAULT_MAX_TPROXY_UDP_FLOWS: usize = 256;
 pub const DEFAULT_TPROXY_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 pub const DEFAULT_TPROXY_UDP_DNS_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_QUIC_SNIFF_PACKETS: usize = 8;
+const MAX_QUIC_SNIFF_BYTES: usize = 16 * 1024;
 
 /// Decodes Linux `sockaddr_in` (16B) or `sockaddr_in6` (28B) from `IP_ORIGDSTADDR` / `IPV6_ORIGDSTADDR`.
 pub fn parse_orig_dst_sockaddr(is_ipv6: bool, data: &[u8]) -> Option<SocketAddr> {
@@ -259,7 +262,7 @@ impl TProxyUdpManager {
                 client_addr,
                 orig_dst,
                 idle_to,
-                sniffed_host: Mutex::new(String::new()),
+                sniff_state: Mutex::new(UdpSniffState::default()),
                 direct_udp: tokio::sync::Mutex::new(None),
                 direct_pump_abort: Mutex::new(None),
                 upstream: tokio::sync::Mutex::new(None),
@@ -342,12 +345,22 @@ impl Drop for FlowUpstreamConn {
     }
 }
 
+#[derive(Default)]
+struct UdpSniffState {
+    done: bool,
+    host: String,
+    quic: Option<QuicInitialReassembler>,
+    pending: Vec<Vec<u8>>,
+    pending_bytes: usize,
+    timer_abort: Option<tokio::task::AbortHandle>,
+}
+
 pub struct TProxyUdpFlow {
     mgr: Arc<TProxyUdpManager>,
     pub client_addr: SocketAddr,
     pub orig_dst: SocketAddr,
     idle_to: Duration,
-    sniffed_host: Mutex<String>,
+    sniff_state: Mutex<UdpSniffState>,
 
     direct_udp: tokio::sync::Mutex<Option<Arc<UdpSocket>>>,
     direct_pump_abort: Mutex<Option<tokio::task::AbortHandle>>,
@@ -381,6 +394,16 @@ impl TProxyUdpFlow {
             return;
         }
         self.mgr.state.health.dec_tproxy_flow();
+        {
+            let mut st = self.sniff_state.lock();
+            st.done = true;
+            st.quic = None;
+            st.pending.clear();
+            st.pending_bytes = 0;
+            if let Some(ab) = st.timer_abort.take() {
+                ab.abort();
+            }
+        }
         self.direct_udp.lock().await.take();
         if let Some(ab) = self.direct_pump_abort.lock().take() {
             ab.abort();
@@ -395,17 +418,119 @@ impl TProxyUdpFlow {
         }
     }
 
-    fn resolve_target_host(&self, payload: &[u8]) -> String {
-        let mut sni = self.sniffed_host.lock();
-        if sni.is_empty() && self.mgr.state.config.tproxy_sniff && self.orig_dst.port() != 53 {
-            if let Some(h) = extract_quic_initial_sni(payload) {
-                *sni = h;
-            }
+    async fn flush_sniff_timeout(self: &Arc<Self>) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
         }
-        if !sni.is_empty() {
-            sni.clone()
-        } else {
-            self.orig_dst.ip().to_string()
+        let batch = {
+            let mut st = self.sniff_state.lock();
+            if st.done {
+                return;
+            }
+            st.done = true;
+            st.quic = None;
+            st.timer_abort = None;
+            st.pending_bytes = 0;
+            std::mem::take(&mut st.pending)
+        };
+        for pkt in batch {
+            if self.closed.load(Ordering::Acquire) {
+                break;
+            }
+            self.forward_packet("", &pkt).await;
+        }
+    }
+
+    async fn handle_packet(self: &Arc<Self>, payload: &[u8]) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        self.touch();
+
+        enum SniffDecision {
+            ForwardNow { host: String, batch: Vec<Vec<u8>> },
+            Buffered,
+        }
+
+        let decision = {
+            let mut st = self.sniff_state.lock();
+            if st.done {
+                SniffDecision::ForwardNow {
+                    host: st.host.clone(),
+                    batch: Vec::new(),
+                }
+            } else if !self.mgr.state.config.tproxy_sniff || self.orig_dst.port() == 53 {
+                st.done = true;
+                SniffDecision::ForwardNow {
+                    host: String::new(),
+                    batch: Vec::new(),
+                }
+            } else {
+                let res = st
+                    .quic
+                    .get_or_insert_with(QuicInitialReassembler::default)
+                    .feed(payload);
+                match res {
+                    QuicSniffResult::Found(h) => {
+                        st.host = h.clone();
+                        st.done = true;
+                        st.quic = None;
+                        st.pending_bytes = 0;
+                        if let Some(ab) = st.timer_abort.take() {
+                            ab.abort();
+                        }
+                        let batch = std::mem::take(&mut st.pending);
+                        SniffDecision::ForwardNow { host: h, batch }
+                    }
+                    QuicSniffResult::NeedMore
+                        if st.pending.len() + 1 < MAX_QUIC_SNIFF_PACKETS
+                            && st.pending_bytes + payload.len() <= MAX_QUIC_SNIFF_BYTES =>
+                    {
+                        st.pending_bytes += payload.len();
+                        st.pending.push(payload.to_vec());
+                        if st.timer_abort.is_none() {
+                            let timeout = if self.mgr.state.config.tproxy_sniff_timeout.is_zero() {
+                                DEFAULT_TPROXY_SNIFF_TIMEOUT
+                            } else {
+                                self.mgr.state.config.tproxy_sniff_timeout
+                            };
+                            let flow_clone = Arc::clone(self);
+                            let h = tokio::spawn(async move {
+                                tokio::time::sleep(timeout).await;
+                                flow_clone.flush_sniff_timeout().await;
+                            });
+                            st.timer_abort = Some(h.abort_handle());
+                        }
+                        SniffDecision::Buffered
+                    }
+                    QuicSniffResult::NeedMore | QuicSniffResult::NotFound => {
+                        st.done = true;
+                        st.quic = None;
+                        st.pending_bytes = 0;
+                        if let Some(ab) = st.timer_abort.take() {
+                            ab.abort();
+                        }
+                        let batch = std::mem::take(&mut st.pending);
+                        SniffDecision::ForwardNow {
+                            host: String::new(),
+                            batch,
+                        }
+                    }
+                }
+            }
+        };
+
+        match decision {
+            SniffDecision::Buffered => {}
+            SniffDecision::ForwardNow { host, batch } => {
+                for pkt in batch {
+                    if self.closed.load(Ordering::Acquire) {
+                        return;
+                    }
+                    self.forward_packet(&host, &pkt).await;
+                }
+                self.forward_packet(&host, payload).await;
+            }
         }
     }
 
@@ -455,13 +580,17 @@ impl TProxyUdpFlow {
         });
     }
 
-    async fn handle_packet(self: &Arc<Self>, payload: &[u8]) {
+    async fn forward_packet(self: &Arc<Self>, sniffed_host: &str, payload: &[u8]) {
         if self.closed.load(Ordering::Acquire) {
             return;
         }
         self.touch();
 
-        let dst_host = self.resolve_target_host(payload);
+        let dst_host = if !sniffed_host.is_empty() {
+            sniffed_host.to_string()
+        } else {
+            self.orig_dst.ip().to_string()
+        };
         let dst_port = self.orig_dst.port();
         let mut url = Url::default();
         url.parse_host_port(&join_host_port(&dst_host, &dst_port.to_string()));
@@ -1338,5 +1467,80 @@ mod tests {
         assert!(!flow.in_dedicated_cooldown("proxy2", Instant::now()));
 
         mgr.close().await;
+    }
+
+    #[tokio::test]
+    async fn test_tproxy_udp_quic_fragmented_sni_reassembly_and_timeout() {
+        let dir = std::env::temp_dir().join(format!("xrouter_tproxy_quic_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let block_file = dir.join("block.sites");
+        std::fs::write(&block_file, "www.google.com\n").unwrap();
+
+        let mut cfg = Config::default();
+        cfg.stat_file.clear();
+        cfg.direct_file.clear();
+        cfg.proxy_file.clear();
+        cfg.block_file = block_file.to_string_lossy().into_owned();
+        cfg.fault_file.clear();
+        cfg.tproxy_sniff = true;
+        cfg.tproxy_sniff_timeout = Duration::from_millis(45);
+        cfg.udp_allowed_port.allow_all = true;
+        let state = AppState::build(cfg).unwrap();
+
+        let rw = Arc::new(MockReplyWriter {
+            replies: Mutex::new(Vec::new()),
+        });
+        let rw_dyn: Arc<dyn TProxyReplyWriter> = Arc::clone(&rw) as Arc<dyn TProxyReplyWriter>;
+        let mgr = TProxyUdpManager::new(Arc::clone(&state), "0.0.0.0:7893".into(), rw_dyn);
+
+        let dcid = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01, 0x02];
+        let frags = crate::sniff::quic::build_test_quic_fragmented_packets(
+            0x0000_0001,
+            &dcid,
+            Some("www.google.com"),
+            1250,
+            1100,
+        );
+        assert_eq!(frags.len(), 2);
+
+        // 1. In-order fragmented QUIC Initial packets: first held cleanly, second flushes both under www.google.com
+        let cli1: SocketAddr = "192.168.1.50:51001".parse().unwrap();
+        let dst1: SocketAddr = "142.250.190.4:443".parse().unwrap();
+        mgr.handle_packet(cli1, dst1, &frags[0]).await;
+        assert_eq!(state.traffic.snapshot().blocked_requests, 0);
+        assert!(state.events.list("", "").is_empty());
+
+        mgr.handle_packet(cli1, dst1, &frags[1]).await;
+        assert_eq!(state.traffic.snapshot().blocked_requests, 2);
+        let evs = state.events.list("www.google.com", "block");
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].reason, "user-block");
+
+        // 2. Out-of-order fragmented QUIC Initial packets (pkt1 then pkt0)
+        let cli2: SocketAddr = "192.168.1.50:51002".parse().unwrap();
+        mgr.handle_packet(cli2, dst1, &frags[1]).await;
+        assert_eq!(state.traffic.snapshot().blocked_requests, 2);
+        mgr.handle_packet(cli2, dst1, &frags[0]).await;
+        assert_eq!(state.traffic.snapshot().blocked_requests, 4);
+
+        // 3. Timeout fallback: incomplete fragment flushes cleanly after tproxy_sniff_timeout
+        let echo_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_sock.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            if let Ok((n, peer)) = echo_sock.recv_from(&mut buf).await {
+                let _ = echo_sock.send_to(&buf[..n], peer).await;
+            }
+        });
+        let cli3: SocketAddr = "192.168.1.50:51003".parse().unwrap();
+        mgr.handle_packet(cli3, echo_addr, &frags[0]).await;
+        assert!(rw.replies.lock().is_empty(), "must buffer briefly until sniff timeout");
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(rw.replies.lock().len(), 1, "incomplete fragment must flush after sniff timeout");
+
+        echo_task.abort();
+        mgr.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
