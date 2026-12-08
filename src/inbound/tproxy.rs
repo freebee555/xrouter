@@ -15,6 +15,8 @@ use crate::upstream::socket::PrefixStream;
 use crate::url::{join_host_port, split_host_port, Url};
 
 pub const MAX_TPROXY_SNIFF_BYTES: usize = 4096;
+pub const DEFAULT_TPROXY_CLIENT_FIRST_SNIFF_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(5);
 
 pub fn is_tproxy_self_target(dst: SocketAddr, listen_addr: &str) -> bool {
     let dst = unmap_sockaddr(dst);
@@ -51,35 +53,62 @@ pub fn should_skip_tcp_sniff_port(port: u16) -> bool {
     matches!(port, 21 | 22 | 25 | 110 | 143 | 587 | 3306)
 }
 
+pub fn is_client_first_tcp_sniff_port(port: u16) -> bool {
+    matches!(port, 80 | 443)
+}
+
 pub async fn sniff_tproxy_tcp_prefix<S: AsyncRead + Unpin>(
     conn: &mut S,
     dst_port: u16,
     enable_sniff: bool,
     sniff_timeout: std::time::Duration,
+    first_byte_timeout: std::time::Duration,
 ) -> (Option<String>, Vec<u8>, bool) {
     if !enable_sniff || should_skip_tcp_sniff_port(dst_port) {
         return (None, Vec::new(), false);
     }
-    let timeout = if sniff_timeout.is_zero() {
+    let tail_timeout = if sniff_timeout.is_zero() {
         DEFAULT_TPROXY_SNIFF_TIMEOUT
     } else {
         sniff_timeout
     };
+    let initial_timeout = if is_client_first_tcp_sniff_port(dst_port) {
+        let fb = if first_byte_timeout.is_zero() {
+            DEFAULT_TPROXY_CLIENT_FIRST_SNIFF_TIMEOUT
+        } else {
+            first_byte_timeout
+        };
+        fb.max(tail_timeout)
+    } else {
+        tail_timeout
+    };
 
     let mut buf = Vec::with_capacity(MAX_TPROXY_SNIFF_BYTES);
     let mut tmp = [0u8; MAX_TPROXY_SNIFF_BYTES];
-    let deadline = tokio::time::Instant::now() + timeout;
 
+    match tokio::time::timeout(initial_timeout, conn.read(&mut tmp)).await {
+        Ok(Ok(0)) => return (None, Vec::new(), true),
+        Ok(Err(_)) | Err(_) => return (None, Vec::new(), false),
+        Ok(Ok(n)) => {
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(sni) = extract_tls_client_hello_sni(&buf) {
+                return (Some(sni), buf, false);
+            }
+            if let Some(h) = extract_http_host(&buf) {
+                return (Some(h), buf, false);
+            }
+            if !tls_client_hello_need_more(&buf) && !bytes_maybe_incomplete_http(&buf) {
+                return (None, buf, false);
+            }
+        }
+    }
+
+    let deadline = tokio::time::Instant::now() + tail_timeout;
     while buf.len() < MAX_TPROXY_SNIFF_BYTES {
         let rem = MAX_TPROXY_SNIFF_BYTES - buf.len();
         let read_res = tokio::time::timeout_at(deadline, conn.read(&mut tmp[..rem])).await;
         match read_res {
-            Ok(Ok(0)) => {
-                if buf.is_empty() {
-                    return (None, Vec::new(), true);
-                }
-                break;
-            }
+            Ok(Ok(0)) => break,
             Ok(Ok(n)) => {
                 buf.extend_from_slice(&tmp[..n]);
                 if let Some(sni) = extract_tls_client_hello_sni(&buf) {
@@ -112,6 +141,7 @@ pub async fn handle_tproxy_tcp_conn<S>(
         orig_dst.port(),
         state.config.tproxy_sniff,
         state.config.tproxy_sniff_timeout,
+        state.config.read_timeout,
     )
     .await;
     if closed_early {
@@ -187,8 +217,14 @@ mod tests {
                 .await
                 .unwrap();
         });
-        let (host, peeked, closed) =
-            sniff_tproxy_tcp_prefix(&mut srv, 80, true, Duration::from_millis(200)).await;
+        let (host, peeked, closed) = sniff_tproxy_tcp_prefix(
+            &mut srv,
+            80,
+            true,
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+        )
+        .await;
         assert!(!closed);
         assert_eq!(host.as_deref(), Some("example.org"));
         assert!(!peeked.is_empty());
@@ -198,10 +234,108 @@ mod tests {
         tokio::spawn(async move {
             cli2.write_all(b"SSH-2.0-OpenSSH\r\n").await.unwrap();
         });
-        let (h2, p2, c2) =
-            sniff_tproxy_tcp_prefix(&mut srv2, 22, true, Duration::from_millis(50)).await;
+        let (h2, p2, c2) = sniff_tproxy_tcp_prefix(
+            &mut srv2,
+            22,
+            true,
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+        )
+        .await;
         assert!(!c2);
         assert!(h2.is_none());
         assert!(p2.is_empty());
+    }
+
+    fn build_tls_client_hello_record(sni: &str) -> Vec<u8> {
+        let mut ext = Vec::new();
+        let sb = sni.as_bytes();
+        let list_len = 1 + 2 + sb.len();
+        let ext_len = 2 + list_len;
+        ext.extend_from_slice(&0x0000u16.to_be_bytes());
+        ext.extend_from_slice(&(ext_len as u16).to_be_bytes());
+        ext.extend_from_slice(&(list_len as u16).to_be_bytes());
+        ext.push(0x00);
+        ext.extend_from_slice(&(sb.len() as u16).to_be_bytes());
+        ext.extend_from_slice(sb);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]);
+        body.extend_from_slice(&[0u8; 32]);
+        body.push(0);
+        body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]);
+        body.extend_from_slice(&[0x01, 0x00]);
+        body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+        body.extend_from_slice(&ext);
+
+        let mut hs = Vec::new();
+        hs.push(0x01);
+        let blen = body.len();
+        hs.push(((blen >> 16) & 0xff) as u8);
+        hs.push(((blen >> 8) & 0xff) as u8);
+        hs.push((blen & 0xff) as u8);
+        hs.extend_from_slice(&body);
+
+        let mut rec = Vec::with_capacity(5 + hs.len());
+        rec.extend_from_slice(&[0x16, 0x03, 0x01]);
+        rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+        rec.extend_from_slice(&hs);
+        rec
+    }
+
+    #[tokio::test]
+    async fn test_sniff_tproxy_tcp_preconnect_wait_on_443_and_fast_timeout_on_other_ports() {
+        // 1. Port 443 delayed preconnect (100ms > 40ms tail timeout, < 400ms first-byte wait)
+        let (mut cli1, mut srv1) = tokio::io::duplex(4096);
+        let ch = build_tls_client_hello_record("www.google.com");
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let _ = cli1.write_all(&ch).await;
+        });
+        let (h1, p1, c1) = sniff_tproxy_tcp_prefix(
+            &mut srv1,
+            443,
+            true,
+            Duration::from_millis(40),
+            Duration::from_millis(400),
+        )
+        .await;
+        assert!(!c1);
+        assert_eq!(h1.as_deref(), Some("www.google.com"));
+        assert!(!p1.is_empty());
+
+        // 2. Port 443 unused preconnect closed early -> closed_early == true
+        let (cli2, mut srv2) = tokio::io::duplex(64);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            drop(cli2);
+        });
+        let (h2, p2, c2) = sniff_tproxy_tcp_prefix(
+            &mut srv2,
+            443,
+            true,
+            Duration::from_millis(40),
+            Duration::from_millis(400),
+        )
+        .await;
+        assert!(c2);
+        assert!(h2.is_none());
+        assert!(p2.is_empty());
+
+        // 3. Non-80/443 port keeps short tail_timeout (40ms) instead of waiting 400ms
+        let (_cli3, mut srv3) = tokio::io::duplex(64);
+        let t0 = std::time::Instant::now();
+        let (h3, p3, c3) = sniff_tproxy_tcp_prefix(
+            &mut srv3,
+            8443,
+            true,
+            Duration::from_millis(40),
+            Duration::from_millis(400),
+        )
+        .await;
+        assert!(t0.elapsed() < Duration::from_millis(200));
+        assert!(!c3);
+        assert!(h3.is_none());
+        assert!(p3.is_empty());
     }
 }

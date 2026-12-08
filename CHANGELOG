@@ -3,6 +3,7 @@
 - refactor(breaking): rename default manual site override files from `direct`/`direct.txt` and `blocked`/`blocked.txt` to `direct.sites` and `proxy.sites`, add `block.sites` (`storage.blockFile`) for user-defined domain/IP/CIDR blocking across proxy routing, built-in DNS, Web UI, and hot-reload, and support IPv4/IPv6 CIDR entries directly inside `direct.sites` / `proxy.sites` / `block.sites`.
 - refactor(breaking): remove all built-in hardcoded public direct/proxy domain lists (`builtin_sites.rs`) while retaining built-in private IP and `.local`/`.lan`/local-domain direct shortcuts (taking precedence over `alwaysProxy`). Public routing/block rules now strictly come from `config.json`, `*.sites`, and learned stats.
 - fix(tproxy-udp): add cross-packet QUIC Initial `CRYPTO` frame reassembly (`QuicInitialReassembler`) with bounded buffering and `tproxySniffTimeout` fallback so fragmented post-quantum Chrome ClientHellos (e.g., `X25519MLKEM768`) reliably extract SNI on UDP/443.
+- fix(tproxy-tcp): wait up to `readTimeout` for the first client byte on client-first ports (`80`/`443`) before enforcing `tproxySniffTimeout`, preventing browser speculative TCP preconnections from falling back to raw-IP direct routing before ClientHello arrives.
 
 1.2.2 (2026-12-07)
 - feat(dns): add per-server and default DNS IP query strategy (`ipv4_only`, `ipv6_only`, `prefer_ipv4`, `prefer_ipv6`, accepting space/hyphen/underscore aliases) across `dns.servers.*.strategy` and `dns.strategy`, plus bootstrap resolution and Web UI route diagnosis display.
