@@ -2,7 +2,7 @@
 
 xRouter 是一个基于 Rust 构建的智能 HTTP / SOCKS5 / Mixed / TPROXY 路由代理服务器，能够自动识别直连受阻或不可达的站点，并仅对需要转发的流量动态调度上游代理，同时支持自定义规则集分流与内置 Web 状态诊断面板。
 
-当前版本：V1.3 (`1.3.1`)
+当前版本：V1.3 (`1.3.3`)
 
 ## 核心功能
 
@@ -61,6 +61,7 @@ Unix 系统默认按顺序查找 `~/.xrouter/config.json`，若不存在则回�
     }
   },
   "routing": {
+    "quicPolicy": "block-proxy",
     "alwaysProxy": false,
     "raceDelay": "500ms",
     "dialTimeout": "5s",
@@ -107,6 +108,7 @@ xrouter migrate [-c ...] [-out ...] [-force] # 将旧版 rc 配置转换为模�
 | `listen` | 本地监听地址 | `listen = mixed://127.0.0.1:7777`、`tproxy://0.0.0.0:7893`、`http://...` 或 `socks5://...` |
 | `tproxyMark` | Linux TPROXY 出站 socket 的 `SO_MARK` 标记（十进制或 `0xff`，用于绕过本机 `OUTPUT` 链防环路） | `tproxyMark = 255` |
 | `tproxySniff` | TPROXY 是否对 TCP（TLS SNI / HTTP Host）和 UDP（QUIC Initial SNI）执行首包域名嗅探（默认 `true`） | `tproxySniff = true` |
+| `routing.quicPolicy` / `quicPolicy` | UDP 入站 QUIC 策略（默认 `block-proxy`） | `allow` / `block-proxy` / `block-all` |
 | `tproxySniffTimeout` | TPROXY TCP 首包嗅探超时时间（默认 `150ms`） | `tproxySniffTimeout = 150ms` |
 | `proxy` | SOCKS5 / HTTP CONNECT 上游代理 | `proxy = socks5://127.0.0.1:1080` 或 `proxy = http://user:pass@host:port` |
 | `socksParent` | 同上，兼容旧配置写法 | `socksParent = 127.0.0.1:1080` |
@@ -178,6 +180,12 @@ table inet xrouter_tproxy {
 }
 ```
 
+### 1.3.3 的 UDP 入站 QUIC 策略
+
+旧配置升级后默认采用 `block-proxy`，拦截命中强制代理、命名代理或学习代理的 QUIC 流量，包括允许回退直连的代理路由。直连 QUIC 保留。设为 `allow` 可恢复旧行为，`block-all` 也会拦截直连 QUIC。已有屏蔽规则优先。修改后需重启。
+
+程序通过带 CRYPTO 数据的 QUIC v1/v2 Initial 包识别流量，不限端口。关闭嗅探时按原目标 IP 分流。未识别到 Initial 的流量可能放行。策略静默丢包，单独计入 `runtime.quicBlockedPackets`。部分客户端需等待超时才回退 TCP，不支持回退的应用可能无法连接。SOCKS5 和 Mixed 的 UDP ASSOCIATE 按客户端提供的目标域名或 IP 分流，仅拦截识别出的 QUIC Initial 包。HTTP CONNECT 仅承载 TCP。内置 DNS 不受影响。旧字段 `tproxy.quicPolicy` 和 rc 的 `tproxyQuicPolicy` 仍可用，作用于所有上述 UDP 入口。
+
 ## 手动指定直连、代理与屏蔽规则（`.sites`）
 
 配置文件所在目录下的 `direct.sites`、`proxy.sites` 与 `block.sites` 文件用于手动指定域名、IP 或 IPv4/IPv6 CIDR 网段（支持每 5 秒自动热重载及 Unix `SIGHUP` 信号立即重载）。
@@ -239,6 +247,7 @@ xRouter 将连接被重置、连接超时、首包读取超时、TLS 握手注�
 
 - **多协议上游与独立 `detour` / 查询策略**：支持 `https://`（DoH）、`tls://`（DoT）、`tcp://`、`udp://`，支持指定 `sni` / `serverName`、`bootstrap` 解析、每条上游独立 `detour`（`"direct"`、`"proxy"`、命名代理如 `"proxy1"` 或 `"follow"` 跟随命中规则的命名代理），以及每条上游独立的 IP 协议查询策略 `strategy`（`"ipv4_only"`、`"ipv6_only"`、`"prefer_ipv4"`、`"prefer_ipv6"`，亦可在 `"dns"` 顶层设默认 `strategy`）。
 - **严格防 DNS 泄漏**：与代理引擎共享 `direct` / `proxy` / `block` / `ruleSet` / 私网及本地直连 / `alwaysProxy` 规则判定。判定走代理的域名严格只查询 `servers.proxy` → `servers.default`，**绝不回退到 `servers.direct` 或系统 `/etc/resolv.conf`**，且自动剥离 EDNS Client Subnet（ECS），失败直接返回 `SERVFAIL`。
+- **DNS 长连接复用**：DoH（HTTP/1.1 Keep-Alive）、DoT 和 TCP DNS 自动复用连接，减少 TCP / SOCKS5 / TLS 握手。按 DNS 地址、TLS 名称和实际出站路径隔离；每条连接同时处理一个查询。每个连接池键最多保留 8 条空闲连接，全局最多 64 条，空闲 30 秒后回收。复用连接失效时，普通 DNS 查询在原出站路径上新建连接重试一次；规则重载、网络重置或切换首选代理会清理相应连接池。无需增加配置。
 - **高性能缓存**：内置 LRU + Singleflight 并发合并缓存，自动按剩余 TTL 递减改写响应包，支持正负缓存、`minTtl`/`maxTtl`/`negativeTtl` 与 `serveStale`，规则更新或 Web UI 纠偏后自动失效。
 
 ## 技术栈

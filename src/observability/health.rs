@@ -25,6 +25,8 @@ pub struct RuntimeMetricsSnapshot {
     pub mem_num_gc: u32,
     #[serde(rename = "udpDroppedPackets")]
     pub udp_dropped_packets: i64,
+    #[serde(default, rename = "quicBlockedPackets")]
+    pub quic_blocked_packets: i64,
     #[serde(rename = "udpReplyFailures")]
     pub udp_reply_failures: i64,
     #[serde(rename = "tcpAcceptErrors")]
@@ -42,6 +44,7 @@ pub struct RuntimeHealth {
     active_tproxy_udp_flows: AtomicI64,
     active_tproxy_shared_upstreams: AtomicI64,
     active_tasks: AtomicI64,
+    quic_blocked_packets: AtomicI64,
     udp_dropped_packets: AtomicI64,
     udp_reply_failures: AtomicI64,
     tcp_accept_errors: AtomicI64,
@@ -105,6 +108,9 @@ impl RuntimeHealth {
         self.active_tasks.fetch_sub(1, Ordering::Relaxed) - 1
     }
 
+    pub fn inc_quic_block(&self) {
+        self.quic_blocked_packets.fetch_add(1, Ordering::Relaxed);
+    }
     pub fn inc_udp_drop(&self) -> i64 {
         self.udp_dropped_packets.fetch_add(1, Ordering::Relaxed) + 1
     }
@@ -119,6 +125,7 @@ impl RuntimeHealth {
     }
 
     pub fn reset_counters(&self) {
+        self.quic_blocked_packets.store(0, Ordering::Relaxed);
         self.udp_dropped_packets.store(0, Ordering::Relaxed);
         self.udp_reply_failures.store(0, Ordering::Relaxed);
         self.tcp_accept_errors.store(0, Ordering::Relaxed);
@@ -148,6 +155,7 @@ impl RuntimeHealth {
             mem_sys_bytes: rss,
             mem_heap_inuse_bytes: rss,
             mem_num_gc: 0,
+            quic_blocked_packets: self.quic_blocked_packets.load(Ordering::Relaxed),
             udp_dropped_packets: self.udp_dropped_packets.load(Ordering::Relaxed),
             udp_reply_failures: self.udp_reply_failures.load(Ordering::Relaxed),
             tcp_accept_errors: self.tcp_accept_errors.load(Ordering::Relaxed),

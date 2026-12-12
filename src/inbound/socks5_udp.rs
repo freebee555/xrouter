@@ -866,6 +866,16 @@ impl SocksUdpSession {
                         continue;
                     }
 
+                    // One association can carry unrelated datagrams. Match the
+                    // inner QUIC Initial, never block the entire association.
+                    if let Some(reason) = super::quic_block_reason(self.state.config.quic_policy, decision.mode) {
+                        if crate::sniff::quic::is_quic_initial(payload) {
+                            self.state.health.inc_quic_block();
+                            self.record_event_once(&url, "block", reason, "");
+                            continue;
+                        }
+                    }
+
                     let mut fallback_from_proxy = false;
                     if decision.mode == RouteMode::ProxyOnly && !decision.proxy_name.is_empty() {
                         match self.send_via_upstream(&decision.proxy_name, &buf[..n]).await {
@@ -976,5 +986,70 @@ mod tests {
         let mut bad = p4.clone();
         bad[2] = 0x01;
         assert!(parse_socks_udp_packet(&bad).is_err());
+    }
+
+    #[tokio::test]
+    async fn quic_policy_on_socks_and_mixed_keeps_other_udp_working() {
+        use crate::config::{Config, QuicPolicy};
+        use crate::inbound::mixed::handle_mixed_connection;
+        use crate::inbound::http::HttpListenerMeta;
+        use crate::inbound::socks5::handle_socks_connection;
+        use crate::sniff::quic::build_test_quic_initial_packet;
+        use tokio::net::TcpListener;
+
+        for mixed in [false, true] {
+            for policy in [QuicPolicy::Allow, QuicPolicy::BlockProxy, QuicPolicy::BlockAll] {
+                let cfg = Config {
+                    quic_policy: policy, always_proxy: true,
+                    stat_file: String::new(), direct_file: String::new(),
+                    block_file: String::new(), proxy_file: String::new(), fault_file: String::new(),
+                    ..Config::default()
+                };
+                let state = AppState::build(cfg).unwrap();
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let st = state.clone();
+                let task = tokio::spawn(async move {
+                    let (tcp, peer) = listener.accept().await.unwrap();
+                    if mixed {
+                        let meta = Arc::new(HttpListenerMeta::new(addr.to_string(), String::new(), true));
+                        handle_mixed_connection(st, tcp, Some(peer), Some(addr), meta).await;
+                    } else {
+                        handle_socks_connection(st, tcp, Some(peer), Some(addr)).await;
+                    }
+                });
+                let mut ctrl = TcpStream::connect(addr).await.unwrap();
+                ctrl.write_all(&[5, 1, 0, 5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+                let mut reply = [0; 12];
+                tokio::time::timeout(Duration::from_secs(2), ctrl.read_exact(&mut reply)).await.unwrap().unwrap();
+                assert_eq!(&reply[..6], &[5, 0, 5, 0, 0, 1]);
+                let relay = SocketAddr::new(addr.ip(), u16::from_be_bytes([reply[10], reply[11]]));
+                let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let port = target.local_addr().unwrap().port();
+                let initial = build_test_quic_initial_packet(1, &[7; 8], "test.example.org");
+                for (host, dst_port, payload) in [
+                    ("test.example.org", 443, initial.as_slice()),
+                    ("127.0.0.1", port, initial.as_slice()),
+                    ("127.0.0.1", port, b"normal".as_slice()),
+                ] {
+                    let packet = encode_socks_udp_packet(host, dst_port, payload).unwrap();
+                    client.send_to(&packet, relay).await.unwrap();
+                }
+                let mut buf = [0; 2048];
+                let mut expected = vec![b"normal".as_slice()];
+                if policy != QuicPolicy::BlockAll { expected.insert(0, initial.as_slice()); }
+                for data in expected {
+                    let n = tokio::time::timeout(Duration::from_secs(2), target.recv(&mut buf)).await.unwrap().unwrap();
+                    assert_eq!(&buf[..n], data);
+                }
+                let metrics = state.health.snapshot(0);
+                assert_eq!(metrics.quic_blocked_packets, match policy {
+                    QuicPolicy::Allow => 0, QuicPolicy::BlockProxy => 1, QuicPolicy::BlockAll => 2,
+                });
+                assert_eq!(metrics.udp_dropped_packets, i64::from(policy == QuicPolicy::Allow));
+                task.abort();
+            }
+        }
     }
 }

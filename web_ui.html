@@ -235,6 +235,7 @@
       <div class="kv"><span>TCP 连接 / UDP Flow</span><span id="rtConnsVal" class="mono">0 / 0</span></div>
       <div class="kv"><span>UDP 细项 (SOCKS/TPROXY/共享)</span><span id="rtUdpDetailVal" class="mono">0 / 0 / 0</span></div>
       <div class="kv"><span>协程数 / 内存 (Alloc / Sys)</span><span id="rtResVal" class="mono">0 · 0 B / 0 B</span></div>
+      <div class="kv"><span>QUIC 策略拦截（包）</span><span id="rtQuicBlocked" class="mono">0</span></div>
       <div class="kv"><span>UDP 丢包 / 回包失败</span><span id="rtUdpErrVal" class="mono">0 / 0</span></div>
       <div class="kv"><span>Accept 异常 / 限流拒绝</span><span id="rtTcpErrVal" class="mono">0 / 0</span></div>
     </div>
@@ -571,6 +572,7 @@
     $('rtConnsVal').textContent = (rt.activeTcpConns || 0) + ' / ' + (rt.activeUdpFlows || 0);
     $('rtUdpDetailVal').textContent = (rt.activeSocksUdpSessions || 0) + ' / ' + (rt.activeTproxyUdpFlows || 0) + ' / ' + (rt.activeTproxySharedUpstreams || 0);
     $('rtResVal').textContent = (rt.goroutines || 0) + ' · ' + fmtBytes(rt.memAllocBytes) + ' / ' + fmtBytes(rt.memSysBytes) + ' (GC ' + (rt.memNumGC || 0) + ')';
+    $('rtQuicBlocked').textContent = String(rt.quicBlockedPackets || 0);
     const udpErrEl = $('rtUdpErrVal');
     const udpDrop = rt.udpDroppedPackets || 0;
     const udpFail = rt.udpReplyFailures || 0;

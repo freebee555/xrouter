@@ -292,10 +292,19 @@ pub struct Config {
     pub web_session_ttl: Duration,
 
     pub tproxy_mark: i32,
+    pub quic_policy: QuicPolicy,
     pub tproxy_sniff: bool,
     pub tproxy_sniff_timeout: Duration,
 
     pub dns: DnsConfig,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum QuicPolicy {
+    Allow,
+    BlockProxy,
+    BlockAll,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -636,6 +645,7 @@ impl Config {
             web_auth: String::new(),
             web_session_ttl: DEFAULT_WEB_SESSION_TTL,
             tproxy_mark: 0,
+            quic_policy: QuicPolicy::BlockProxy,
             tproxy_sniff: true,
             tproxy_sniff_timeout: DEFAULT_TPROXY_SNIFF_TIMEOUT,
             dns: DnsConfig::default(),

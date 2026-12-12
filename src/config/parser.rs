@@ -593,6 +593,10 @@ pub fn parse_config_file(rc_path: &str, cli_override: Option<&RunArgs>) -> Resul
                 }
                 cfg.tproxy_mark = n;
             }
+            "quicPolicy" | "tproxyQuicPolicy" => {
+                cfg.quic_policy = serde_json::from_value(serde_json::Value::String(val.into()))
+                    .map_err(|e| CowError::Config(format!("quicPolicy: {e}")))?;
+            }
             "tproxySniff" => cfg.tproxy_sniff = parse_bool(val, "tproxySniff")?,
             "tproxySniffTimeout" => {
                 let d = parse_go_duration(val)?;

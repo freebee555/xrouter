@@ -1,4 +1,5 @@
 pub mod cache;
+pub mod pool;
 pub mod router;
 pub mod upstream;
 pub mod wire;
@@ -65,6 +66,7 @@ pub struct DnsService {
     pub inflight: Arc<Singleflight>,
     pub stats: Arc<DnsStats>,
     pub tls: Arc<TlsConnector>,
+    pub connections: pool::DnsConnectionPool,
 }
 
 impl DnsService {
@@ -74,11 +76,13 @@ impl DnsService {
             inflight: Arc::new(Singleflight::new()),
             stats: Arc::new(DnsStats::default()),
             tls: build_dns_tls_connector(),
+            connections: pool::DnsConnectionPool::default(),
         }
     }
 
     pub fn clear_cache(&self) {
         self.cache.clear();
+        self.connections.clear();
     }
 
     pub fn remove_domain(&self, domain: &str) {

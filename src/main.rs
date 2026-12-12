@@ -173,6 +173,7 @@ fn spawn_background_tasks(state: Arc<AppState>, shutdown: watch::Receiver<bool>)
                     }
                     _ = fault_tick.tick() => {
                         let _ = st.faults.flush();
+                        st.dns.connections.reap_stale();
                         reap_cnt = reap_cnt.wrapping_add(1);
                         if reap_cnt.is_multiple_of(12) {
                             st.conn_pool.reap_stale();

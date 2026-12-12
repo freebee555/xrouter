@@ -2,7 +2,7 @@
 
 xRouter is an intelligent HTTP / SOCKS5 / Mixed / TPROXY routing proxy server built in Rust. It automatically detects unreachable or disrupted direct connections and dynamically routes only affected traffic through upstream proxies, paired with custom rulesets and an embedded Web diagnostics dashboard.
 
-Current version: V1.3 (`1.3.1`)
+Current version: V1.3 (`1.3.3`)
 
 ## Features
 
@@ -61,6 +61,7 @@ On Unix, xRouter looks for `~/.xrouter/config.json` first and falls back to `~/.
     }
   },
   "routing": {
+    "quicPolicy": "block-proxy",
     "alwaysProxy": false,
     "raceDelay": "500ms",
     "dialTimeout": "5s",
@@ -107,6 +108,7 @@ xrouter migrate [-c ...] [-out ...] [-force] # convert legacy rc into modular co
 | `listen` | Local listen address | `listen = mixed://127.0.0.1:7777`, `tproxy://0.0.0.0:7893`, `http://...`, or `socks5://...` |
 | `tproxyMark` | Linux TPROXY outbound socket `SO_MARK` value | `tproxyMark = 255` |
 | `tproxySniff` | Sniff TLS SNI / HTTP Host / QUIC Initial SNI on TPROXY connections | `tproxySniff = true` |
+| `routing.quicPolicy` / `quicPolicy` | UDP inbound QUIC policy (default `block-proxy`) | `allow` / `block-proxy` / `block-all` |
 | `tproxySniffTimeout` | TPROXY initial packet sniff timeout | `tproxySniffTimeout = 150ms` |
 | `proxy` | SOCKS5 / HTTP CONNECT parent proxy | `proxy = socks5://127.0.0.1:1080` or `proxy = http://user:pass@host:port` |
 | `socksParent` | Legacy alias for SOCKS5 parent proxy | `socksParent = 127.0.0.1:1080` |
@@ -143,6 +145,12 @@ The Web UI is embedded directly into the single `xrouter` binary with zero exter
    sudo ./script/install-service.sh --binary ./target/release/xrouter --proxy socks5://127.0.0.1:1080
    ```
    This installs `/usr/local/bin/xrouter`, initializes `/etc/xrouter/rc` with a generated `webAuth` password, and enables `xrouter.service` (`systemctl reload xrouter` reloads rules via `SIGHUP` without dropping connections).
+
+### UDP inbound QUIC policy in 1.3.3
+
+Existing configurations default to `block-proxy`. This drops recognized QUIC on forced, named and learned proxy routes, including proxy routes with direct fallback. Direct routes remain eligible for QUIC. Use `allow` for the previous behavior or `block-all` to drop recognized QUIC on direct routes too. Explicit block rules take precedence. Restart after changing the setting.
+
+Detection uses QUIC v1/v2 Initial packets with CRYPTO data, regardless of port. With sniffing disabled, routing uses the original IP. Flows without a recognizable Initial may pass. Drops are silent and counted in `runtime.quicBlockedPackets`. Clients may take time to retry over TCP or fail without fallback. SOCKS5 and Mixed UDP ASSOCIATE use the requested domain or IP and drop only recognized QUIC Initial packets. HTTP CONNECT uses TCP only. Built-in DNS is unaffected. Legacy `tproxy.quicPolicy` and rc `tproxyQuicPolicy` apply to all these UDP inbounds.
 
 ## Manual direct / proxy / block site lists (`.sites`)
 
@@ -222,3 +230,7 @@ Enable the `"dns"` module in `config.json` to run a dual-protocol (**UDP + TCP**
 ## Credits
 
 xRouter evolved from [cow](https://github.com/cyfdecyf/cow) created by [@cyfdecyf](https://github.com/cyfdecyf). Deep appreciation to the original author and all contributors for their foundational design and work.
+
+### DNS connection reuse
+
+DoH (HTTP/1.1 keep-alive), DoT, and TCP DNS automatically reuse connections, isolated by DNS endpoint, TLS identity, and effective outbound route. Each connection serves one outstanding query. The pool retains up to 8 idle connections per key and 64 globally, expiring after 30 seconds of inactivity. Ordinary DNS queries retry once over a fresh connection on the same route if a reused connection fails. Rule reloads, network resets, and preferred-proxy changes invalidate pooled connections. No additional configuration is required.

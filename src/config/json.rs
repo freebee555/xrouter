@@ -69,6 +69,8 @@ pub struct JsonRuleSet {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct JsonRouting {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_policy: Option<super::QuicPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub always_proxy: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub race_delay: Option<String>,
@@ -105,6 +107,8 @@ pub struct JsonTproxy {
     pub sniff: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sniff_timeout: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_policy: Option<super::QuicPolicy>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -601,6 +605,14 @@ pub fn parse_json_config_str(content: &str, cfg: &mut Config, cmd_has_listen: bo
     if let Some(v) = jc.tproxy.sniff {
         cfg.tproxy_sniff = v;
     }
+    if let (Some(global), Some(legacy)) = (jc.routing.quic_policy, jc.tproxy.quic_policy) {
+        if global != legacy {
+            return Err(CowError::Config("conflicting routing.quicPolicy and tproxy.quicPolicy".into()));
+        }
+    }
+    if let Some(policy) = jc.routing.quic_policy.or(jc.tproxy.quic_policy) {
+        cfg.quic_policy = policy;
+    }
     if let Some(ref s) = jc.tproxy.sniff_timeout {
         let d = parse_go_duration(s)?;
         if d.is_zero() {
@@ -982,6 +994,7 @@ pub fn config_to_json_string(cfg: &Config) -> Result<String> {
         .collect();
 
     let routing = JsonRouting {
+        quic_policy: Some(cfg.quic_policy),
         always_proxy: Some(cfg.always_proxy),
         race_delay: Some(format_go_duration(cfg.race_delay)),
         dial_timeout: Some(format_go_duration(cfg.dial_timeout)),
@@ -1007,6 +1020,7 @@ pub fn config_to_json_string(cfg: &Config) -> Result<String> {
 
     let tproxy = JsonTproxy {
         mark: Some(IntOrHex::Int(cfg.tproxy_mark)),
+        quic_policy: None,
         sniff: Some(cfg.tproxy_sniff),
         sniff_timeout: Some(format_go_duration(cfg.tproxy_sniff_timeout)),
     };
@@ -1270,6 +1284,8 @@ mod tests {
 
         // Unknown fields (including legacy storage.blockedFile) must be rejected
         let mut dummy = Config::default();
+        assert_eq!(dummy.quic_policy, crate::config::QuicPolicy::BlockProxy);
+        assert!(parse_json_config_str(r#"{"tproxy":{"quicPolicy":"bad"}}"#, &mut dummy, false).is_err());
         assert!(parse_json_config_str(r#"{"unknownSection": {}}"#, &mut dummy, false).is_err());
         assert!(parse_json_config_str(r#"{"storage": {"blockedFile": "blocked"}}"#, &mut dummy, false).is_err());
 
@@ -1291,6 +1307,7 @@ mod tests {
              udpAllowedPort = 53, 443, 10000-10010\n\
              ruleSet = direct https://example.com/cn.srs\n\
              ruleSet = proxy2 https://example.com/google.srs\n\
+             tproxyQuicPolicy = allow\n\
              tproxyMark = 255\n\
              webAddr = 0.0.0.0:7778\n\
              webAuth = admin:pass123\n\
@@ -1304,6 +1321,7 @@ mod tests {
         std::fs::write(&json_path, &json_str).unwrap();
 
         let p2 = parse_config_file(json_path.to_str().unwrap(), None).unwrap();
+        assert_eq!(p2.config.quic_policy, crate::config::QuicPolicy::Allow);
         assert_eq!(p1.config.listens, p2.config.listens);
         assert_eq!(p1.config.parents, p2.config.parents);
         assert_eq!(p1.config.named_parents, p2.config.named_parents);
@@ -1405,5 +1423,18 @@ mod tests {
             &mut bad,
             false
         ).is_err());
+    }
+
+    #[test]
+    fn quic_policy_global_and_legacy_config() {
+        use crate::config::QuicPolicy;
+        for section in ["routing", "tproxy"] {
+            let mut cfg = Config::default();
+            let json = serde_json::json!({(section): {"quicPolicy": "block-all"}});
+            parse_json_config_str(&json.to_string(), &mut cfg, false).unwrap();
+            assert_eq!(cfg.quic_policy, QuicPolicy::BlockAll);
+        }
+        let conflict = r#"{"routing":{"quicPolicy":"allow"},"tproxy":{"quicPolicy":"block-all"}}"#;
+        assert!(parse_json_config_str(conflict, &mut Config::default(), false).is_err());
     }
 }

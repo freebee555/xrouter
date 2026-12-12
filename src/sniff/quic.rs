@@ -108,7 +108,15 @@ pub struct QuicInitialReassembler {
     total_chunk_bytes: usize,
 }
 
+pub(crate) fn is_quic_initial(pkt: &[u8]) -> bool {
+    extract_quic_initial_crypto_chunks(pkt).is_some()
+}
+
 impl QuicInitialReassembler {
+    pub(crate) fn recognized(&self) -> bool {
+        self.dcid.is_some()
+    }
+
     /// Feeds a UDP payload (possibly carrying a single or coalesced QUIC Initial fragment).
     pub fn feed(&mut self, pkt: &[u8]) -> QuicSniffResult {
         match extract_quic_initial_crypto_chunks(pkt) {

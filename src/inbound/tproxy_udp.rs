@@ -10,7 +10,7 @@ use parking_lot::Mutex;
 use tokio::io::AsyncReadExt;
 use tokio::net::UdpSocket;
 
-use crate::config::DEFAULT_TPROXY_SNIFF_TIMEOUT;
+use crate::config::{QuicPolicy, DEFAULT_TPROXY_SNIFF_TIMEOUT};
 use crate::error::{CowError, Result};
 use crate::inbound::socks5_udp::{
     encode_socks_udp_packet, parse_socks_udp_packet, unmap_sockaddr,
@@ -348,6 +348,7 @@ impl Drop for FlowUpstreamConn {
 #[derive(Default)]
 struct UdpSniffState {
     done: bool,
+    is_quic: bool,
     host: String,
     quic: Option<QuicInitialReassembler>,
     pending: Vec<Vec<u8>>,
@@ -422,7 +423,7 @@ impl TProxyUdpFlow {
         if self.closed.load(Ordering::Acquire) {
             return;
         }
-        let batch = {
+        let (batch, is_quic) = {
             let mut st = self.sniff_state.lock();
             if st.done {
                 return;
@@ -431,13 +432,13 @@ impl TProxyUdpFlow {
             st.quic = None;
             st.timer_abort = None;
             st.pending_bytes = 0;
-            std::mem::take(&mut st.pending)
+            (std::mem::take(&mut st.pending), st.is_quic)
         };
         for pkt in batch {
             if self.closed.load(Ordering::Acquire) {
                 break;
             }
-            self.forward_packet("", &pkt).await;
+            self.forward_packet("", is_quic, &pkt).await;
         }
     }
 
@@ -452,24 +453,33 @@ impl TProxyUdpFlow {
             Buffered,
         }
 
-        let decision = {
+        let (decision, is_quic) = {
             let mut st = self.sniff_state.lock();
-            if st.done {
+            let cfg = &self.mgr.state.config;
+            // A reordered non-Initial packet may arrive before the first Initial.
+            if st.done && !st.is_quic && cfg.quic_policy != QuicPolicy::Allow
+                && payload.first().is_some_and(|b| b & 0xc0 == 0xc0)
+            {
+                st.done = false;
+            }
+            let decision = if st.done {
                 SniffDecision::ForwardNow {
                     host: st.host.clone(),
                     batch: Vec::new(),
                 }
-            } else if !self.mgr.state.config.tproxy_sniff || self.orig_dst.port() == 53 {
+            } else if !cfg.tproxy_sniff || self.orig_dst.port() == 53 {
+                if cfg.quic_policy != QuicPolicy::Allow {
+                    st.is_quic = crate::sniff::quic::is_quic_initial(payload);
+                }
                 st.done = true;
                 SniffDecision::ForwardNow {
                     host: String::new(),
                     batch: Vec::new(),
                 }
             } else {
-                let res = st
-                    .quic
-                    .get_or_insert_with(QuicInitialReassembler::default)
-                    .feed(payload);
+                let parser = st.quic.get_or_insert_with(QuicInitialReassembler::default);
+                let res = parser.feed(payload);
+                st.is_quic = parser.recognized();
                 match res {
                     QuicSniffResult::Found(h) => {
                         st.host = h.clone();
@@ -517,7 +527,8 @@ impl TProxyUdpFlow {
                         }
                     }
                 }
-            }
+            };
+            (decision, st.is_quic)
         };
 
         match decision {
@@ -527,9 +538,9 @@ impl TProxyUdpFlow {
                     if self.closed.load(Ordering::Acquire) {
                         return;
                     }
-                    self.forward_packet(&host, &pkt).await;
+                    self.forward_packet(&host, is_quic, &pkt).await;
                 }
-                self.forward_packet(&host, payload).await;
+                self.forward_packet(&host, is_quic, payload).await;
             }
         }
     }
@@ -580,7 +591,7 @@ impl TProxyUdpFlow {
         });
     }
 
-    async fn forward_packet(self: &Arc<Self>, sniffed_host: &str, payload: &[u8]) {
+    async fn forward_packet(self: &Arc<Self>, sniffed_host: &str, is_quic: bool, payload: &[u8]) {
         if self.closed.load(Ordering::Acquire) {
             return;
         }
@@ -613,6 +624,14 @@ impl TProxyUdpFlow {
             self.mgr.state.traffic.inc_blocked();
             self.record_rate_limited_event(&dst_host, "block", &decision.reason, "");
             return;
+        }
+
+        if is_quic {
+            if let Some(reason) = super::quic_block_reason(self.mgr.state.config.quic_policy, decision.mode) {
+                self.mgr.state.health.inc_quic_block();
+                self.record_event_once(&url, "block", reason, "");
+                return;
+            }
         }
 
         let mut fallback_from_proxy = false;
@@ -1542,5 +1561,71 @@ mod tests {
         echo_task.abort();
         mgr.close().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn quic_policy_respects_routes_and_counts_only_policy_drops() {
+        use crate::sniff::quic::build_test_quic_initial_packet;
+        let dcid = [1, 2, 3, 4, 5, 6, 7, 8];
+        let client = "192.168.1.10:50101".parse().unwrap();
+        let dst = "203.0.113.1:443".parse().unwrap();
+        for (policy, sniff, expected) in [
+            (QuicPolicy::BlockProxy, true, 2),
+            (QuicPolicy::BlockProxy, false, 2),
+            (QuicPolicy::Allow, true, 0),
+        ] {
+            let cfg = Config {
+                quic_policy: policy, always_proxy: true, tproxy_sniff: sniff,
+                stat_file: String::new(), direct_file: String::new(),
+                block_file: String::new(), proxy_file: String::new(), fault_file: String::new(),
+                ..Config::default()
+            };
+            let state = AppState::build(cfg).unwrap();
+            let mgr = TProxyUdpManager::new(state.clone(), "0.0.0.0:7893".into(),
+                Arc::new(MockReplyWriter { replies: Mutex::new(Vec::new()) }));
+            let pkt = build_test_quic_initial_packet(1, &dcid, "test.example.org");
+            mgr.handle_packet(client, dst, &pkt).await;
+            mgr.handle_packet(client, dst, &[0x41; 32]).await;
+            let metrics = state.health.snapshot(0);
+            assert_eq!(metrics.quic_blocked_packets, expected);
+            // Unblocked traffic reaches the original no-parent failure path.
+            assert_eq!(metrics.udp_dropped_packets, 2 - expected);
+            if expected > 0 {
+                assert_eq!(state.events.list("", "block")[0].reason, "quic-block-proxy");
+            }
+            state.health.reset_counters();
+            assert_eq!(state.health.snapshot(0).quic_blocked_packets, 0);
+            mgr.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn quic_direct_and_non_quic_udp_are_distinct() {
+        use crate::sniff::quic::build_test_quic_initial_packet;
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dst = echo.local_addr().unwrap();
+        let pkt = build_test_quic_initial_packet(0x6b3343cf, &[4; 8], "test.local");
+        for policy in [QuicPolicy::BlockProxy, QuicPolicy::BlockAll] {
+            let cfg = Config {
+                quic_policy: policy, stat_file: String::new(), direct_file: String::new(),
+                block_file: String::new(), proxy_file: String::new(), fault_file: String::new(),
+                ..Config::default()
+            };
+            let state = AppState::build(cfg).unwrap();
+            let mgr = TProxyUdpManager::new(state.clone(), "0.0.0.0:7893".into(),
+                Arc::new(MockReplyWriter { replies: Mutex::new(Vec::new()) }));
+            mgr.handle_packet("192.168.1.1:50100".parse().unwrap(), dst, &pkt).await;
+            mgr.handle_packet("192.168.1.1:50101".parse().unwrap(), dst, b"ordinary udp").await;
+            let mut buf = [0; 2048];
+            let mut expected: Vec<&[u8]> = vec![b"ordinary udp"];
+            if policy == QuicPolicy::BlockProxy { expected.insert(0, &pkt); }
+            for data in expected {
+                let (n, _) = tokio::time::timeout(Duration::from_secs(1), echo.recv_from(&mut buf)).await.unwrap().unwrap();
+                assert_eq!(&buf[..n], data);
+            }
+            assert_eq!(state.health.snapshot(0).quic_blocked_packets, i64::from(policy == QuicPolicy::BlockAll));
+            assert_eq!(state.health.snapshot(0).udp_dropped_packets, 0);
+            mgr.close().await;
+        }
     }
 }

@@ -98,6 +98,7 @@ impl AppState {
 
     pub fn reset_network_state(&self) {
         self.parents.reset_failures();
+        self.dns.connections.clear();
         self.conn_pool.close_all();
         tracing::info!("network recovered, reset parent proxy failure counts and idle pool");
     }

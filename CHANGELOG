@@ -1,3 +1,11 @@
+1.3.3 (2026-12-12)
+- feat(udp): apply QUIC policy to TPROXY and SOCKS5/Mixed UDP ASSOCIATE, blocking proxied QUIC by default. Set routing.quicPolicy to allow for the previous behavior or block-all for all recognized QUIC flows.
+- feat(web): report QUIC policy drops separately from UDP errors.
+
+1.3.2 (2026-12-12)
+- feat(dns): reuse DoH HTTP/1.1, DoT, and TCP DNS connections with route-isolated bounded idle pools, stale-connection retry, and automatic invalidation on rule reload, network reset, and preferred proxy changes.
+- fix(dns): consume complete HTTP chunked responses including trailers before reuse and reject ambiguous response framing.
+
 1.3.1 (2026-12-08)
 - fix(tproxy-udp): add cross-packet QUIC Initial `CRYPTO` frame reassembly (`QuicInitialReassembler`) with bounded buffering and `tproxySniffTimeout` fallback so fragmented post-quantum Chrome ClientHellos (e.g., `X25519MLKEM768`) reliably extract SNI on UDP/443.
 - fix(tproxy-tcp): wait up to `readTimeout` for the first client byte on client-first ports (`80`/`443`) before enforcing `tproxySniffTimeout`, preventing browser speculative TCP preconnections from falling back to raw-IP direct routing before ClientHello arrives.

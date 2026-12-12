@@ -119,10 +119,9 @@ async fn resolve_via_bootstrap(
         let resp = match proto {
             DnsProto::Udp => query_udp_direct_raw(bs_addr, &query, timeout, tproxy_mark).await,
             DnsProto::Tcp => {
-                let mut stream =
-                    connect_tcp_with_mark(&bs_addr.to_string(), timeout, tproxy_mark)
-                        .await
-                        .map_err(CowError::Io)?;
+                let mut stream = connect_tcp_with_mark(&bs_addr.to_string(), timeout, tproxy_mark)
+                    .await
+                    .map_err(CowError::Io)?;
                 exchange_dns_tcp(&mut stream, &query, timeout).await
             }
             _ => {
@@ -276,11 +275,7 @@ async fn query_udp_via_proxy(
         EffectiveDetour::DefaultProxy => {
             state
                 .parents
-                .associate_udp(
-                    state.config.tproxy_mark,
-                    &state.timeouts,
-                    &state.faults,
-                )
+                .associate_udp(state.config.tproxy_mark, &state.timeouts, &state.faults)
                 .await?
         }
         EffectiveDetour::NamedProxy(name) => {
@@ -384,7 +379,7 @@ async fn exchange_doh_http<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
     server: &DnsServerConfig,
     query: &[u8],
     timeout: Duration,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, bool)> {
     let host_hdr = if server.port == 443 {
         if server.host.contains(':') {
             format!("[{}]", server.host)
@@ -400,7 +395,7 @@ async fn exchange_doh_http<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
          Content-Type: application/dns-message\r\n\
          Accept: application/dns-message\r\n\
          Content-Length: {}\r\n\
-         Connection: close\r\n\r\n",
+         Connection: keep-alive\r\n\r\n",
         server.path,
         query.len()
     );
@@ -415,7 +410,9 @@ async fn exchange_doh_http<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
         let hdr_end = loop {
             let n = stream.read(&mut tmp).await?;
             if n == 0 {
-                return Err(CowError::Message("unexpected EOF reading DoH response".into()));
+                return Err(CowError::Message(
+                    "unexpected EOF reading DoH response".into(),
+                ));
             }
             buf.extend_from_slice(&tmp[..n]);
             if let Some(pos) = find_double_crlf(&buf) {
@@ -437,28 +434,50 @@ async fn exchange_doh_http<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
             return Err(CowError::Message(format!("DoH HTTP status {code}")));
         }
 
+        let mut reusable = resp.version == Some(1);
         let mut content_len: Option<usize> = None;
         let mut chunked = false;
         for h in resp.headers.iter() {
             let val = String::from_utf8_lossy(h.value);
             if h.name.eq_ignore_ascii_case("content-length") {
-                content_len = val.trim().parse::<usize>().ok();
-            } else if h.name.eq_ignore_ascii_case("transfer-encoding")
-                && val.to_ascii_lowercase().contains("chunked")
-            {
+                let len = val
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| CowError::Message("invalid DoH Content-Length".into()))?;
+                if content_len.is_some_and(|old| old != len) {
+                    return Err(CowError::Message("conflicting DoH Content-Length".into()));
+                }
+                content_len = Some(len);
+            } else if h.name.eq_ignore_ascii_case("transfer-encoding") {
+                if !val.trim().eq_ignore_ascii_case("chunked") || chunked {
+                    return Err(CowError::Message(
+                        "unsupported DoH Transfer-Encoding".into(),
+                    ));
+                }
                 chunked = true;
+            } else if h.name.eq_ignore_ascii_case("connection")
+                && val
+                    .split(',')
+                    .any(|v| v.trim().eq_ignore_ascii_case("close"))
+            {
+                reusable = false;
             }
         }
 
+        if chunked && content_len.is_some() {
+            return Err(CowError::Message("ambiguous DoH response framing".into()));
+        }
         let mut body = buf[hdr_end..].to_vec();
         if chunked {
             loop {
-                if let Some(decoded) = try_decode_chunked(&body)? {
-                    return Ok(decoded);
+                if let Some((decoded, consumed)) = try_decode_chunked(&body)? {
+                    return Ok((decoded, reusable && consumed == body.len()));
                 }
                 let n = stream.read(&mut tmp).await?;
                 if n == 0 {
-                    return Err(CowError::Message("unexpected EOF in chunked DoH body".into()));
+                    return Err(CowError::Message(
+                        "unexpected EOF in chunked DoH body".into(),
+                    ));
                 }
                 body.extend_from_slice(&tmp[..n]);
                 if body.len() > MAX_DOH_BODY_BYTES + 4096 {
@@ -476,8 +495,9 @@ async fn exchange_doh_http<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
                 }
                 body.extend_from_slice(&tmp[..n]);
             }
+            reusable &= body.len() == cl;
             body.truncate(cl);
-            Ok(body)
+            Ok((body, reusable))
         } else {
             loop {
                 let n = stream.read(&mut tmp).await?;
@@ -489,7 +509,7 @@ async fn exchange_doh_http<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
                     return Err(CowError::Message("DoH body too large".into()));
                 }
             }
-            Ok(body)
+            Ok((body, false))
         }
     })
     .await
@@ -497,12 +517,10 @@ async fn exchange_doh_http<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unp
 }
 
 fn find_double_crlf(buf: &[u8]) -> Option<usize> {
-    buf.windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|i| i + 4)
+    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
 }
 
-fn try_decode_chunked(raw: &[u8]) -> Result<Option<Vec<u8>>> {
+fn try_decode_chunked(raw: &[u8]) -> Result<Option<(Vec<u8>, usize)>> {
     let mut pos = 0usize;
     let mut out = Vec::new();
     loop {
@@ -516,13 +534,25 @@ fn try_decode_chunked(raw: &[u8]) -> Result<Option<Vec<u8>>> {
             .map_err(|_| CowError::Message("invalid chunk size".into()))?;
         pos += crlf_rel + 2;
         if sz == 0 {
-            if raw[pos..].len() < 2 {
-                return Ok(None);
+            // Consume all trailers and the final empty line before reusing the stream.
+            loop {
+                let Some(end) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+                    return Ok(None);
+                };
+                pos += end + 2;
+                if end == 0 {
+                    return Ok(Some((out, pos)));
+                }
             }
-            return Ok(Some(out));
+        }
+        if sz > MAX_DOH_BODY_BYTES.saturating_sub(out.len()) {
+            return Err(CowError::Message("DoH decoded body too large".into()));
         }
         if raw.len() < pos + sz + 2 {
             return Ok(None);
+        }
+        if &raw[pos + sz..pos + sz + 2] != b"\r\n" {
+            return Err(CowError::Message("invalid DoH chunk terminator".into()));
         }
         out.extend_from_slice(&raw[pos..pos + sz]);
         if out.len() > MAX_DOH_BODY_BYTES {
@@ -558,30 +588,88 @@ async fn query_single_server(
                 query_udp_via_proxy(state, server, detour, query, timeout).await
             }
         },
-        DnsProto::Tcp => {
-            let mut stream = open_dns_tcp_stream(state, server, detour, timeout).await?;
-            exchange_dns_tcp(&mut stream, query, timeout).await
-        }
-        DnsProto::Tls | DnsProto::Https => {
-            let stream = open_dns_tcp_stream(state, server, detour, timeout).await?;
-            let sni_str = if !server.server_name.is_empty() {
-                server.server_name.as_str()
-            } else {
-                server.host.as_str()
-            };
-            let sni = ServerName::try_from(sni_str.to_string())
-                .map_err(|_| CowError::Message(format!("invalid TLS serverName {sni_str:?}")))?;
-            let mut tls_stream = tokio::time::timeout(timeout, tls.connect(sni, stream))
-                .await
-                .map_err(|_| CowError::Message("DNS TLS handshake timeout".into()))?
-                .map_err(CowError::Io)?;
-            if server.proto == DnsProto::Tls {
-                exchange_dns_tcp(&mut tls_stream, query, timeout).await
-            } else {
-                exchange_doh_http(&mut tls_stream, server, query, timeout).await
-            }
+        DnsProto::Tcp | DnsProto::Tls | DnsProto::Https => {
+            query_pooled_stream(state, tls, server, detour, query, timeout).await
         }
     }
+}
+
+// Include TLS identity and effective route, so direct and named proxies never share streams.
+fn connection_key(server: &DnsServerConfig, detour: &EffectiveDetour) -> String {
+    format!(
+        "{:?}|{:?}|{}|{:?}|{:?}|{:?}",
+        server.proto, server.host, server.port, server.path, server.server_name, detour
+    )
+}
+
+async fn query_pooled_stream(
+    state: &AppState,
+    tls: &TlsConnector,
+    server: &DnsServerConfig,
+    detour: &EffectiveDetour,
+    query: &[u8],
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    let key = connection_key(server, detour);
+    let pool = &state.dns.connections;
+    let (generation, mut cached) = pool.take(&key);
+    let reused = cached.is_some();
+    for attempt in 0..2 {
+        let mut stream = if let Some(stream) = cached.take() {
+            stream
+        } else {
+            let stream = open_dns_tcp_stream(state, server, detour, timeout).await?;
+            if server.proto == DnsProto::Tcp {
+                stream
+            } else {
+                let name = if server.server_name.is_empty() {
+                    &server.host
+                } else {
+                    &server.server_name
+                };
+                let sni = ServerName::try_from(name.clone())
+                    .map_err(|_| CowError::Message(format!("invalid TLS serverName {name:?}")))?;
+                let stream = tokio::time::timeout(timeout, tls.connect(sni, stream))
+                    .await
+                    .map_err(|_| CowError::Message("DNS TLS handshake timeout".into()))?
+                    .map_err(CowError::Io)?;
+                Box::new(stream) as Box<dyn AsyncStream>
+            }
+        };
+        let result = if server.proto == DnsProto::Https {
+            exchange_doh_http(&mut stream, server, query, timeout).await
+        } else {
+            exchange_dns_tcp(&mut stream, query, timeout)
+                .await
+                .map(|r| (r, true))
+        };
+        match result {
+            Ok((response, reusable)) => {
+                if response.len() < 12
+                    || query.len() < 12
+                    || response[..2] != query[..2]
+                    || response[2] & 0x80 == 0
+                {
+                    return Err(CowError::Message("invalid DNS upstream response".into()));
+                }
+                if reusable {
+                    pool.put(key, generation, stream);
+                }
+                return Ok(response);
+            }
+            // An idle peer may have closed the connection. Retry once on a fresh
+            // connection via the same route; never return a partial stream to the pool.
+            Err(_)
+                if reused
+                    && attempt == 0
+                    && query.get(2).is_some_and(|flags| flags & 0x78 == 0) =>
+            {
+                continue
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -676,8 +764,7 @@ pub async fn query_upstream_group(
     raw_query: &[u8],
 ) -> Result<Vec<u8>> {
     let dns_cfg = &state.config.dns;
-    let (servers, group_label) =
-        select_servers_for_plan(dns_cfg, plan, state.config.always_proxy);
+    let (servers, group_label) = select_servers_for_plan(dns_cfg, plan, state.config.always_proxy);
     if servers.is_empty() {
         return Err(CowError::Message(format!(
             "no dns upstream server configured for group {group_label}"
@@ -733,3 +820,7 @@ pub async fn query_upstream_group(
 
     Err(last_err.unwrap_or_else(|| CowError::Message("all dns upstream servers failed".into())))
 }
+
+#[cfg(test)]
+#[path = "upstream_tests.rs"]
+mod tests;

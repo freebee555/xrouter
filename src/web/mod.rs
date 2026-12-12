@@ -515,10 +515,13 @@ async fn handle_prefer_parent(
         );
     }
     match state.parents.set_preferred(req.index) {
-        Ok(()) => json_with_no_store(
-            StatusCode::OK,
-            serde_json::json!({"ok": true, "preferred": req.index}),
-        ),
+        Ok(()) => {
+            state.dns.connections.clear();
+            json_with_no_store(
+                StatusCode::OK,
+                serde_json::json!({"ok": true, "preferred": req.index}),
+            )
+        }
         Err(e) => json_with_no_store(
             StatusCode::BAD_REQUEST,
             serde_json::json!({"error": e.to_string()}),

@@ -20,6 +20,7 @@
 
   // 3. 路由策略与规则集
   "routing": {
+    "quicPolicy": "block-proxy",
     "alwaysProxy": false,
     "raceDelay": "500ms",
     "dialTimeout": "5s",
