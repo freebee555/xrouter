@@ -100,91 +100,82 @@ fn skip_dns_name(pkt: &[u8], mut pos: usize) -> Option<usize> {
     None
 }
 
+/// Only single-question Internet lookups, optionally with one EDNS(0) OPT.
+/// Validate the entire datagram before creating a routing or cache key.
 pub fn parse_dns_question(pkt: &[u8]) -> Result<DnsQuestion> {
-    if pkt.len() < 12 {
-        return Err(CowError::Message("dns query packet shorter than 12 bytes".into()));
+    let invalid = || CowError::Message("invalid or unsupported DNS query".into());
+    if pkt.len() < 12 || pkt.len() > u16::MAX as usize {
+        return Err(invalid());
     }
-    if (pkt[2] & 0x80) != 0 {
-        return Err(CowError::Message("expected dns query (QR=0)".into()));
-    }
-    let id = u16::from_be_bytes([pkt[0], pkt[1]]);
-    let rd = (pkt[2] & 0x01) != 0;
-    let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]);
-    let ancount = u16::from_be_bytes([pkt[6], pkt[7]]);
-    let nscount = u16::from_be_bytes([pkt[8], pkt[9]]);
-    let arcount = u16::from_be_bytes([pkt[10], pkt[11]]);
-    if qdcount == 0 {
-        return Err(CowError::Message("dns query has QDCOUNT=0".into()));
+    let word = |i: usize| u16::from_be_bytes([pkt[i], pkt[i + 1]]);
+    // Only RD, AD and CD are meaningful for the queries this resolver handles.
+    if word(2) & !0x0130 != 0 || word(4) != 1 || word(6) != 0 || word(8) != 0 || word(10) > 1 {
+        return Err(invalid());
     }
 
-    let (qname, mut pos) = decode_dns_name(pkt, 12)
-        .ok_or_else(|| CowError::Message("invalid qname in dns query".into()))?;
-    if pos + 4 > pkt.len() {
-        return Err(CowError::Message("truncated dns question".into()));
+    // The first name has no prior names to reference. Reject compression,
+    // ambiguous label boundaries, control bytes and URL-shaped lookups.
+    let mut pos = 12;
+    let mut labels = Vec::new();
+    loop {
+        let len = *pkt.get(pos).ok_or_else(invalid)? as usize;
+        pos += 1;
+        if len > 63 || pos + len - 12 > 255 {
+            return Err(invalid());
+        }
+        if len == 0 {
+            break;
+        }
+        let label = std::str::from_utf8(pkt.get(pos..pos + len).ok_or_else(invalid)?)
+            .map_err(|_| invalid())?;
+        if label.chars().any(|c| c.is_control() || matches!(c, '.' | '/' | '\\')) {
+            return Err(invalid());
+        }
+        labels.push(label);
+        pos += len;
     }
-    let qtype = u16::from_be_bytes([pkt[pos], pkt[pos + 1]]);
-    let qclass = u16::from_be_bytes([pkt[pos + 2], pkt[pos + 3]]);
+    if pos + 4 > pkt.len() {
+        return Err(invalid());
+    }
+    let qtype = word(pos);
+    let qclass = word(pos + 2);
+    if qclass != 1 || matches!(qtype, 0 | 41 | 249..=254 | 65535) {
+        return Err(invalid());
+    }
+    // Service instance names (e.g. DNS-SD TXT/SRV) can contain spaces.
+    if matches!(qtype, 1 | 28 | 64 | 65) && labels.iter().any(|label| {
+        label.starts_with('-') || label.ends_with('-') || !label.chars().all(|c|
+            c.is_alphanumeric() || matches!(c, '-' | '_' | '*'))
+    }) {
+        return Err(invalid());
+    }
     pos += 4;
     let question_end = pos;
-
-    for _ in 1..qdcount {
-        let Some(next) = skip_dns_name(pkt, pos) else {
-            return Err(CowError::Message("invalid extra question in dns query".into()));
-        };
-        if next + 4 > pkt.len() {
-            return Err(CowError::Message("truncated extra question in dns query".into()));
+    let mut edns_udp_size = 512;
+    if word(10) == 1 {
+        if pos + 11 > pkt.len() || pkt[pos] != 0 || word(pos + 1) != 41
+            || word(pos + 5) != 0 || pos + 11 + word(pos + 9) as usize != pkt.len()
+        {
+            return Err(invalid());
         }
-        pos = next + 4;
-    }
-
-    let mut edns_udp_size = 512u16;
-    for _ in 0..(ancount as usize + nscount as usize) {
-        let Some(next) = skip_dns_name(pkt, pos) else {
-            return Ok(DnsQuestion {
-                id,
-                qname,
-                qtype,
-                qclass,
-                rd,
-                edns_udp_size,
-                question_end,
-            });
-        };
-        if next + 10 > pkt.len() {
-            break;
-        }
-        let rdlen = u16::from_be_bytes([pkt[next + 8], pkt[next + 9]]) as usize;
-        pos = next + 10 + rdlen;
-        if pos > pkt.len() {
-            break;
+        edns_udp_size = word(pos + 3).max(512);
+        pos += 11;
+        while pos < pkt.len() {
+            if pos + 4 > pkt.len() {
+                return Err(invalid());
+            }
+            pos += 4 + word(pos + 2) as usize;
         }
     }
-
-    for _ in 0..arcount {
-        let Some(next) = skip_dns_name(pkt, pos) else {
-            break;
-        };
-        if next + 10 > pkt.len() {
-            break;
-        }
-        let rtype = u16::from_be_bytes([pkt[next], pkt[next + 1]]);
-        let rclass = u16::from_be_bytes([pkt[next + 2], pkt[next + 3]]);
-        let rdlen = u16::from_be_bytes([pkt[next + 8], pkt[next + 9]]) as usize;
-        if rtype == 41 {
-            edns_udp_size = rclass.max(512);
-        }
-        pos = next + 10 + rdlen;
-        if pos > pkt.len() {
-            break;
-        }
+    if pos != pkt.len() {
+        return Err(invalid());
     }
-
     Ok(DnsQuestion {
-        id,
-        qname,
+        id: word(0),
+        qname: labels.join(".").to_ascii_lowercase(),
         qtype,
         qclass,
-        rd,
+        rd: pkt[2] & 1 != 0,
         edns_udp_size,
         question_end,
     })
@@ -592,5 +583,37 @@ mod tests {
         assert!(!response_has_answer_type(&nodata, 1));
         assert!(response_has_answer_type(&zero, 1));
         assert!(!response_has_answer_type(&zero, 28));
+    }
+
+    #[test]
+    fn validate_lookup_names_and_packet_boundaries() {
+        use crate::upstream::socket::build_dns_query;
+        for (host, ty) in [
+            ("", 2), ("router.lan", 1), ("baidu.com.lan", 28),
+            ("b._dns-sd._udp.lan", 12), ("1.0.0.127.in-addr.arpa", 12),
+            ("Office Printer._ipp._tcp.local", 33), ("_443._https.example.org", 65),
+            ("xn--fsqu00a.example", 1),
+        ] {
+            assert!(parse_dns_question(&build_dns_query(host, ty)).is_ok(), "{host}");
+        }
+        for host in ["https://baidu.com.lan", "https://m.163.com/.lan", "a b.com",
+            "example.com:443", "a.b/c", "-bad.example", r"a\b", "a\x00b"] {
+            assert!(parse_dns_question(&build_dns_query(host, 1)).is_err(), "{host}");
+        }
+        let long = ["a".repeat(63), "b".repeat(63), "c".repeat(63), "d".repeat(62)].join(".");
+        assert!(parse_dns_question(&build_dns_query(&long, 1)).is_err());
+        let valid = build_query_with_ecs("test.lan", 1, true);
+        for n in 0..valid.len() {
+            assert!(parse_dns_question(&valid[..n]).is_err(), "truncation at {n}");
+        }
+        for (index, value) in [(2, 0x81), (2, 0x28), (3, 0x40), (5, 2), (7, 1),
+            (9, 1), (11, 2), (12, 0xc0), (12, 64), (valid.len() - 8, 99)] {
+            let mut bad = valid.clone();
+            bad[index] = value;
+            assert!(parse_dns_question(&bad).is_err(), "byte {index}");
+        }
+        let mut extra = valid;
+        extra.push(0);
+        assert!(parse_dns_question(&extra).is_err());
     }
 }

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, UdpSocket};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::watch;
 use xrouter::cli::check::run_config_check;
 use xrouter::config::parser::parse_config_file;
@@ -235,6 +235,29 @@ async fn test_dns_routing_anti_leak_cache_and_dual_protocol() {
 
     // 3. Query direct domain over UDP twice with different IDs -> first hits mock upstream, second hits cache
     let client_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    // Reject URL-shaped lookups on both listeners, before routing or cache access.
+    let invalid = build_test_query(0x1000, "https://baidu.com.lan");
+    client_udp.send_to(&invalid, dns_target).await.unwrap();
+    let mut invalid_tcp = TcpStream::connect(dns_target).await.unwrap();
+    invalid_tcp.write_u16(invalid.len() as u16).await.unwrap();
+    invalid_tcp.write_all(&invalid).await.unwrap();
+    let mut byte = [0; 1];
+    assert_eq!(tokio::time::timeout(Duration::from_secs(2), invalid_tcp.read(&mut byte))
+        .await.unwrap().unwrap(), 0);
+    let mut truncated = TcpStream::connect(dns_target).await.unwrap();
+    truncated.write_u16(100).await.unwrap();
+    truncated.write_all(&invalid[..12]).await.unwrap();
+    truncated.shutdown().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while state.dns.stats.rejected_queries.load(Ordering::Relaxed) < 3 {
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    assert_eq!(state.dns.stats.total_queries.load(Ordering::Relaxed), 0);
+    assert_eq!(state.dns.cache.len(), 0);
+    assert_eq!(direct_hits.load(Ordering::Relaxed), 0);
+    assert_eq!(default_hits.load(Ordering::Relaxed), 0);
+    assert_eq!(state.health.snapshot(0).udp_dropped_packets, 0);
     let q1 = build_test_query(0x1111, "direct.example.com");
     client_udp.send_to(&q1, dns_target).await.unwrap();
     let mut rbuf = [0u8; 2048];
@@ -330,6 +353,7 @@ async fn test_dns_routing_anti_leak_cache_and_dual_protocol() {
     assert_eq!(st_json["dns"]["cacheHits"], 1);
     assert_eq!(st_json["dns"]["blockedQueries"], 1);
     assert_eq!(st_json["dns"]["failedQueries"], 1);
+    assert_eq!(st_json["dns"]["rejectedQueries"], 3);
 
     let diag_resp = http
         .get(format!(

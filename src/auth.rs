@@ -658,7 +658,8 @@ mod tests {
         let nonce = mgr.gen_nonce();
         assert!(mgr.verify_nonce(&nonce).is_ok());
 
-        let tampered = format!("{}0", &nonce[..nonce.len() - 1]);
+        let replacement = if nonce.ends_with('0') { '1' } else { '0' };
+        let tampered = format!("{}{replacement}", &nonce[..nonce.len() - 1]);
         assert!(mgr.verify_nonce(&tampered).is_err());
 
         // Basic auth

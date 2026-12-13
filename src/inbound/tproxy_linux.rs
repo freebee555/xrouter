@@ -17,6 +17,7 @@ use tokio::sync::{watch, Semaphore};
 use crate::inbound::socks5_udp::{unmap_sockaddr, MAX_SOCKS_UDP_PACKET_SIZE};
 use crate::inbound::tproxy::{handle_tproxy_tcp_conn, is_tproxy_self_target};
 use crate::inbound::tproxy_udp::{parse_orig_dst_sockaddr, TProxyReplyWriter, TProxyUdpManager};
+use crate::observability::health::UdpDropReason;
 use crate::state::AppState;
 
 fn setsockopt_int(fd: RawFd, level: libc::c_int, name: libc::c_int, val: libc::c_int) -> io::Result<()> {
@@ -352,13 +353,13 @@ pub async fn serve_tproxy_linux(
                                             });
                                         }
                                         Err(_) => {
-                                            st_u.health.inc_udp_drop();
+                                            st_u.health.inc_udp_drop(UdpDropReason::TproxyBusy);
                                         }
                                     }
                                 }
                             }
                             Ok(Err(_)) => {
-                                st_u.health.inc_udp_drop();
+                                st_u.health.inc_udp_drop(UdpDropReason::TproxyReceive);
                                 break;
                             }
                             Err(_would_block) => break,

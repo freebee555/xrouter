@@ -1,6 +1,25 @@
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI32, AtomicI64, Ordering};
 
 use serde::{Deserialize, Serialize};
+
+// Keep the hot path allocation-free. Derive totals from the same snapshot as the breakdown.
+macro_rules! udp_drop_reasons {
+    ($($reason:ident),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        pub enum UdpDropReason { $($reason),+ }
+
+        const DROP_REASONS: &[UdpDropReason] = &[$(UdpDropReason::$reason),+];
+    };
+}
+
+udp_drop_reasons!(
+    TproxyBusy, TproxyReceive, TproxyInvalidPort, TproxySelf, TproxyPortDenied,
+    TproxyClosed, TproxyRule, TproxyEncode, TproxyUpstream, TproxyNoParent, TproxyDirect,
+    SocksSessionLimit, SocksSource, SocksMalformed, SocksPortDenied, SocksRule,
+    SocksUpstream, SocksNoParent, SocksResolve, SocksDirect,
+);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RuntimeMetricsSnapshot {
@@ -25,6 +44,8 @@ pub struct RuntimeMetricsSnapshot {
     pub mem_num_gc: u32,
     #[serde(rename = "udpDroppedPackets")]
     pub udp_dropped_packets: i64,
+    #[serde(default, rename = "udpDropsByReason")]
+    pub udp_drops_by_reason: BTreeMap<UdpDropReason, i64>,
     #[serde(default, rename = "quicBlockedPackets")]
     pub quic_blocked_packets: i64,
     #[serde(rename = "udpReplyFailures")]
@@ -45,7 +66,7 @@ pub struct RuntimeHealth {
     active_tproxy_shared_upstreams: AtomicI64,
     active_tasks: AtomicI64,
     quic_blocked_packets: AtomicI64,
-    udp_dropped_packets: AtomicI64,
+    udp_drops: [AtomicI64; DROP_REASONS.len()],
     udp_reply_failures: AtomicI64,
     tcp_accept_errors: AtomicI64,
     tcp_rejected_clients: AtomicI64,
@@ -111,8 +132,8 @@ impl RuntimeHealth {
     pub fn inc_quic_block(&self) {
         self.quic_blocked_packets.fetch_add(1, Ordering::Relaxed);
     }
-    pub fn inc_udp_drop(&self) -> i64 {
-        self.udp_dropped_packets.fetch_add(1, Ordering::Relaxed) + 1
+    pub fn inc_udp_drop(&self, reason: UdpDropReason) {
+        self.udp_drops[reason as usize].fetch_add(1, Ordering::Relaxed);
     }
     pub fn inc_udp_reply_fail(&self) -> i64 {
         self.udp_reply_failures.fetch_add(1, Ordering::Relaxed) + 1
@@ -126,7 +147,9 @@ impl RuntimeHealth {
 
     pub fn reset_counters(&self) {
         self.quic_blocked_packets.store(0, Ordering::Relaxed);
-        self.udp_dropped_packets.store(0, Ordering::Relaxed);
+        for counter in &self.udp_drops {
+            counter.store(0, Ordering::Relaxed);
+        }
         self.udp_reply_failures.store(0, Ordering::Relaxed);
         self.tcp_accept_errors.store(0, Ordering::Relaxed);
         self.tcp_rejected_clients.store(0, Ordering::Relaxed);
@@ -144,6 +167,11 @@ impl RuntimeHealth {
         let tasks = self.active_tasks.load(Ordering::Relaxed).max(0) as usize;
         let goroutines = tasks.max((tcp_conns as usize) + (socks_udp as usize) + (tproxy_flows as usize));
 
+        let udp_drops_by_reason: BTreeMap<_, _> = DROP_REASONS
+            .iter()
+            .map(|&reason| (reason, self.udp_drops[reason as usize].load(Ordering::Relaxed)))
+            .filter(|(_, n)| *n > 0)
+            .collect();
         RuntimeMetricsSnapshot {
             active_tcp_conns: tcp_conns,
             active_udp_flows: socks_udp + tproxy_flows,
@@ -156,7 +184,8 @@ impl RuntimeHealth {
             mem_heap_inuse_bytes: rss,
             mem_num_gc: 0,
             quic_blocked_packets: self.quic_blocked_packets.load(Ordering::Relaxed),
-            udp_dropped_packets: self.udp_dropped_packets.load(Ordering::Relaxed),
+            udp_dropped_packets: udp_drops_by_reason.values().sum(),
+            udp_drops_by_reason,
             udp_reply_failures: self.udp_reply_failures.load(Ordering::Relaxed),
             tcp_accept_errors: self.tcp_accept_errors.load(Ordering::Relaxed),
             tcp_rejected_clients: self.tcp_rejected_clients.load(Ordering::Relaxed),

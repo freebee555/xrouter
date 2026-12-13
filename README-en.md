@@ -231,6 +231,10 @@ Enable the `"dns"` module in `config.json` to run a dual-protocol (**UDP + TCP**
 
 xRouter evolved from [cow](https://github.com/cyfdecyf/cow) created by [@cyfdecyf](https://github.com/cyfdecyf). Deep appreciation to the original author and all contributors for their foundational design and work.
 
+### DNS request validation
+
+The built-in DNS service validates UDP and TCP requests before routing. It supports standard single-question IN queries with an optional EDNS(0) OPT record. Malformed, URL-shaped or unsupported requests are silently dropped over UDP or disconnected over TCP and counted separately in `dns.rejectedQueries`. Valid .lan and DNS-SD queries still follow routing rules.
+
 ### DNS connection reuse
 
 DoH (HTTP/1.1 keep-alive), DoT, and TCP DNS automatically reuse connections, isolated by DNS endpoint, TLS identity, and effective outbound route. Each connection serves one outstanding query. The pool retains up to 8 idle connections per key and 64 globally, expiring after 30 seconds of inactivity. Ordinary DNS queries retry once over a fresh connection on the same route if a reused connection fails. Rule reloads, network resets, and preferred-proxy changes invalidate pooled connections. No additional configuration is required.

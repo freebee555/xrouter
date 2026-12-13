@@ -236,7 +236,8 @@
       <div class="kv"><span>UDP 细项 (SOCKS/TPROXY/共享)</span><span id="rtUdpDetailVal" class="mono">0 / 0 / 0</span></div>
       <div class="kv"><span>协程数 / 内存 (Alloc / Sys)</span><span id="rtResVal" class="mono">0 · 0 B / 0 B</span></div>
       <div class="kv"><span>QUIC 策略拦截（包）</span><span id="rtQuicBlocked" class="mono">0</span></div>
-      <div class="kv"><span>UDP 丢包 / 回包失败</span><span id="rtUdpErrVal" class="mono">0 / 0</span></div>
+      <div class="kv"><span>UDP 丢弃及拒绝 / 回包失败</span><span id="rtUdpErrVal" class="mono">0 / 0</span></div>
+      <div id="udpReasons" style="font-size:12px;line-height:1.6"></div>
       <div class="kv"><span>Accept 异常 / 限流拒绝</span><span id="rtTcpErrVal" class="mono">0 / 0</span></div>
     </div>
 
@@ -245,6 +246,7 @@
       <div class="kv"><span>监听地址 / 协议</span><span id="dnsListenVal" class="mono">-</span></div>
       <div class="kv"><span>查询总数 / 缓存命中</span><span id="dnsCacheVal" class="mono">0 · 命中 0% (0 条)</span></div>
       <div class="kv"><span>直连 / 代理 / 默认组</span><span id="dnsRouteVal" class="mono">0 / 0 / 0</span></div>
+      <div class="kv"><span>无效或不支持的 DNS 请求</span><span id="dnsRejectedVal" class="mono">0</span></div>
       <div class="kv"><span>屏蔽 / 失败查询</span><span id="dnsErrVal" class="mono">0 / 0</span></div>
     </div>
   </div>
@@ -577,7 +579,23 @@
     const udpDrop = rt.udpDroppedPackets || 0;
     const udpFail = rt.udpReplyFailures || 0;
     udpErrEl.textContent = udpDrop + ' / ' + udpFail;
-    udpErrEl.style.color = (udpDrop > 0 || udpFail > 0) ? 'var(--red)' : '';
+    const udpLabels = {
+      tproxyBusy: 'TPROXY 并发已满', tproxyReceive: 'TPROXY 接收或原目标读取失败',
+      tproxyInvalidPort: 'TPROXY 无效端口', tproxySelf: 'TPROXY 防环路',
+      tproxyPortDenied: 'TPROXY 端口拒绝', tproxyClosed: 'TPROXY 管理器关闭',
+      tproxyRule: 'TPROXY 规则屏蔽', tproxyEncode: 'TPROXY 封装失败',
+      tproxyUpstream: 'TPROXY 上游失败', tproxyNoParent: 'TPROXY 无上游',
+      tproxyDirect: 'TPROXY 直连发送失败', socksSessionLimit: 'SOCKS5 会话已满',
+      socksSource: 'SOCKS5 来源不匹配', socksMalformed: 'SOCKS5 报文无效',
+      socksPortDenied: 'SOCKS5 端口拒绝', socksRule: 'SOCKS5 规则屏蔽',
+      socksUpstream: 'SOCKS5 上游失败', socksNoParent: 'SOCKS5 无上游',
+      socksResolve: 'SOCKS5 解析失败', socksDirect: 'SOCKS5 直连发送失败'
+    };
+    const reasons = Object.entries(rt.udpDropsByReason || {}).sort((a, b) => b[1] - a[1]);
+    const policyDrops = new Set(['tproxySelf', 'tproxyPortDenied', 'tproxyRule', 'socksPortDenied', 'socksRule']);
+    const errors = reasons.some(([key]) => !policyDrops.has(key)) || udpFail > 0;
+    udpErrEl.style.color = errors ? 'var(--red)' : '';
+    $('udpReasons').textContent = reasons.map(([key, n]) => (udpLabels[key] || key) + ' ' + n).join(' · ');
     const tcpErrEl = $('rtTcpErrVal');
     const accErr = rt.tcpAcceptErrors || 0;
     const rejErr = rt.tcpRejectedClients || 0;
@@ -597,6 +615,7 @@
       const hitPct = lookups > 0 ? Math.round((cacheHits * 100) / lookups) : 0;
       $('dnsCacheVal').textContent = totalQ + ' · 命中 ' + hitPct + '% (' + (dns.cacheEntries || 0) + ' 条)';
       $('dnsRouteVal').textContent = (dns.directQueries || 0) + ' / ' + (dns.proxyQueries || 0) + ' / ' + (dns.defaultQueries || 0);
+      $('dnsRejectedVal').textContent = String(dns.rejectedQueries || 0);
       const dnsErrEl = $('dnsErrVal');
       const blockedQ = dns.blockedQueries || 0;
       const failedQ = dns.failedQueries || 0;

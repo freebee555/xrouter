@@ -32,6 +32,7 @@ const DNS_TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Default)]
 pub struct DnsStats {
+    pub rejected_queries: AtomicI64,
     pub total_queries: AtomicI64,
     pub cache_hits: AtomicI64,
     pub cache_misses: AtomicI64,
@@ -49,6 +50,7 @@ pub struct DnsStatsSnapshot {
     pub enabled: bool,
     pub listen: String,
     pub protocols: Vec<String>,
+    pub rejected_queries: i64,
     pub total_queries: i64,
     pub cache_hits: i64,
     pub cache_misses: i64,
@@ -105,6 +107,7 @@ impl DnsService {
                 String::new()
             },
             protocols,
+            rejected_queries: self.stats.rejected_queries.load(Ordering::Relaxed),
             total_queries: self.stats.total_queries.load(Ordering::Relaxed),
             cache_hits: self.stats.cache_hits.load(Ordering::Relaxed),
             cache_misses: self.stats.cache_misses.load(Ordering::Relaxed),
@@ -141,7 +144,27 @@ impl DnsService {
         raw_query: &[u8],
         is_tcp: bool,
     ) -> Option<Vec<u8>> {
-        let q = parse_dns_question(raw_query).ok()?;
+        let q = self.validate_query(raw_query)?;
+        self.handle_valid_query(state, raw_query, is_tcp, q).await
+    }
+
+    fn validate_query(&self, raw: &[u8]) -> Option<DnsQuestion> {
+        match parse_dns_question(raw) {
+            Ok(q) => Some(q),
+            Err(_) => {
+                self.stats.rejected_queries.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+
+    async fn handle_valid_query(
+        &self,
+        state: &Arc<AppState>,
+        raw_query: &[u8],
+        is_tcp: bool,
+        q: DnsQuestion,
+    ) -> Option<Vec<u8>> {
         self.stats.total_queries.fetch_add(1, Ordering::Relaxed);
 
         let plan = decide_dns_route(state, &q.qname);
@@ -309,13 +332,15 @@ async fn handle_dns_tcp_conn(state: Arc<AppState>, mut stream: TcpStream) {
         }
         let qlen = u16::from_be_bytes(len_buf) as usize;
         if qlen < 12 {
+            state.dns.stats.rejected_queries.fetch_add(1, Ordering::Relaxed);
             break;
         }
         let mut qbuf = vec![0u8; qlen];
-        if tokio::time::timeout(DNS_TCP_IDLE_TIMEOUT, stream.read_exact(&mut qbuf))
-            .await
-            .is_err()
-        {
+        if !matches!(
+            tokio::time::timeout(DNS_TCP_IDLE_TIMEOUT, stream.read_exact(&mut qbuf)).await,
+            Ok(Ok(_))
+        ) {
+            state.dns.stats.rejected_queries.fetch_add(1, Ordering::Relaxed);
             break;
         }
         let Some(resp) = state.dns.handle_query(&state, &qbuf, true).await else {
@@ -353,7 +378,7 @@ pub async fn serve_dns_server(state: Arc<AppState>, shutdown: watch::Receiver<bo
                 let mut sd = shutdown.clone();
                 handles.push(tokio::spawn(async move {
                     let sem = Arc::new(Semaphore::new(MAX_INFLIGHT_DNS_UDP));
-                    let mut buf = vec![0u8; 4096];
+                    let mut buf = vec![0u8; u16::MAX as usize];
                     loop {
                         tokio::select! {
                             _ = sd.changed() => {
@@ -364,16 +389,16 @@ pub async fn serve_dns_server(state: Arc<AppState>, shutdown: watch::Receiver<bo
                             res = udp.recv_from(&mut buf) => {
                                 match res {
                                     Ok((n, peer)) => {
-                                        if n < 12 {
+                                        let Some(q) = st.dns.validate_query(&buf[..n]) else {
                                             continue;
-                                        }
+                                        };
                                         if let Ok(permit) = Arc::clone(&sem).try_acquire_owned() {
                                             let pkt = buf[..n].to_vec();
                                             let st_q = Arc::clone(&st);
                                             let udp_q = Arc::clone(&udp);
                                             tokio::spawn(async move {
                                                 let _permit = permit;
-                                                if let Some(resp) = st_q.dns.handle_query(&st_q, &pkt, false).await {
+                                                if let Some(resp) = st_q.dns.handle_valid_query(&st_q, &pkt, false, q).await {
                                                     let _ = udp_q.send_to(&resp, peer).await;
                                                 }
                                             });

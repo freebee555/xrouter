@@ -13,6 +13,7 @@ use crate::error::{CowError, Result};
 use crate::inbound::socks5::{read_socks_addr, send_socks_reply};
 use crate::observability::events::RouteEvent;
 use crate::route::decision::{decide_initial_route, RouteMode};
+use crate::observability::health::UdpDropReason;
 use crate::state::AppState;
 use crate::upstream::socket::{listen_outbound_udp, resolve_outbound_udp_addr};
 use crate::upstream::socks5::SocksUdpAssoc;
@@ -288,7 +289,7 @@ pub async fn handle_socks_udp_associate<S>(
         .health
         .try_acquire_socks_udp_slot(DEFAULT_MAX_SOCKS_UDP_SESSIONS)
     {
-        state.health.inc_udp_drop();
+        state.health.inc_udp_drop(UdpDropReason::SocksSessionLimit);
         state.faults.record(
             "socks-udp",
             &client_ip_str,
@@ -819,20 +820,20 @@ impl SocksUdpSession {
                         break;
                     };
                     if !self.is_allowed_client_source(src_addr) {
-                        self.state.health.inc_udp_drop();
+                        self.state.health.inc_udp_drop(UdpDropReason::SocksSource);
                         continue;
                     }
                     let Ok((dst_host, dst_port, payload)) = parse_socks_udp_packet(&buf[..n]) else {
-                        self.state.health.inc_udp_drop();
+                        self.state.health.inc_udp_drop(UdpDropReason::SocksMalformed);
                         continue;
                     };
                     let payload_len = payload.len();
                     if !self.pin_client_addr(src_addr) {
-                        self.state.health.inc_udp_drop();
+                        self.state.health.inc_udp_drop(UdpDropReason::SocksSource);
                         continue;
                     }
                     if !self.state.config.is_udp_port_allowed(dst_port) {
-                        self.state.health.inc_udp_drop();
+                        self.state.health.inc_udp_drop(UdpDropReason::SocksPortDenied);
                         self.record_rate_limited_event(
                             &dst_host,
                             dst_port,
@@ -860,7 +861,7 @@ impl SocksUdpSession {
                     );
 
                     if decision.mode == RouteMode::Block {
-                        self.state.health.inc_udp_drop();
+                        self.state.health.inc_udp_drop(UdpDropReason::SocksRule);
                         self.state.traffic.inc_blocked();
                         self.record_rate_limited_event(&dst_host, dst_port, "block", &decision.reason, "");
                         continue;
@@ -884,7 +885,7 @@ impl SocksUdpSession {
                                 self.record_event_once(&url, "proxy", &decision.reason, &srv_label);
                             }
                             Err(e) => {
-                                self.state.health.inc_udp_drop();
+                                self.state.health.inc_udp_drop(UdpDropReason::SocksUpstream);
                                 self.state.faults.record("socks-udp", &url.host_port, &decision.proxy_name, &e.to_string());
                                 self.record_rate_limited_event(&dst_host, dst_port, "failed", &decision.reason, &e.to_string());
                             }
@@ -901,7 +902,7 @@ impl SocksUdpSession {
                                     continue;
                                 }
                                 Err(e) if decision.mode == RouteMode::ProxyOnly => {
-                                    self.state.health.inc_udp_drop();
+                                    self.state.health.inc_udp_drop(UdpDropReason::SocksUpstream);
                                     self.state.faults.record("socks-udp", &url.host_port, "proxy", &e.to_string());
                                     self.record_rate_limited_event(&dst_host, dst_port, "failed", &decision.reason, &e.to_string());
                                     continue;
@@ -911,7 +912,7 @@ impl SocksUdpSession {
                                 }
                             }
                         } else if decision.mode == RouteMode::ProxyOnly {
-                            self.state.health.inc_udp_drop();
+                            self.state.health.inc_udp_drop(UdpDropReason::SocksNoParent);
                             self.record_rate_limited_event(&dst_host, dst_port, "failed", &decision.reason, "no parent proxy");
                             continue;
                         }
@@ -920,14 +921,14 @@ impl SocksUdpSession {
                     let dst_addr = match resolve_outbound_udp_addr(&dst_host, dst_port, self.state.config.tproxy_mark).await {
                         Ok(a) => a,
                         Err(e) => {
-                            self.state.health.inc_udp_drop();
+                            self.state.health.inc_udp_drop(UdpDropReason::SocksResolve);
                             self.state.faults.record("socks-udp", &url.host_port, "direct", &e.to_string());
                             self.record_rate_limited_event(&dst_host, dst_port, "failed", "direct-resolve-failed", &e.to_string());
                             continue;
                         }
                     };
                     if let Err(e) = self.send_via_direct(payload, dst_addr).await {
-                        self.state.health.inc_udp_drop();
+                        self.state.health.inc_udp_drop(UdpDropReason::SocksDirect);
                         self.state.faults.record("socks-udp", &url.host_port, "direct", &e.to_string());
                         self.record_rate_limited_event(&dst_host, dst_port, "failed", "direct-write-failed", &e.to_string());
                         continue;
@@ -1048,6 +1049,8 @@ mod tests {
                     QuicPolicy::Allow => 0, QuicPolicy::BlockProxy => 1, QuicPolicy::BlockAll => 2,
                 });
                 assert_eq!(metrics.udp_dropped_packets, i64::from(policy == QuicPolicy::Allow));
+                assert_eq!(metrics.udp_drops_by_reason.get(&UdpDropReason::SocksNoParent)
+                    .copied().unwrap_or(0), metrics.udp_dropped_packets);
                 task.abort();
             }
         }

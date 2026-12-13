@@ -21,6 +21,7 @@ use crate::inbound::tproxy::is_tproxy_self_target;
 use crate::observability::events::RouteEvent;
 use crate::route::decision::{decide_initial_route, RouteMode};
 use crate::sniff::quic::{QuicInitialReassembler, QuicSniffResult};
+use crate::observability::health::UdpDropReason;
 use crate::state::AppState;
 use crate::upstream::socket::listen_outbound_udp;
 use crate::upstream::socks5::SocksUdpAssoc;
@@ -298,15 +299,15 @@ impl TProxyUdpManager {
         let client_addr = unmap_sockaddr(client_addr);
         let orig_dst = unmap_sockaddr(orig_dst);
         if client_addr.port() == 0 || orig_dst.port() == 0 {
-            self.state.health.inc_udp_drop();
+            self.state.health.inc_udp_drop(UdpDropReason::TproxyInvalidPort);
             return;
         }
         if is_tproxy_self_target(orig_dst, &self.listen_addr) {
-            self.state.health.inc_udp_drop();
+            self.state.health.inc_udp_drop(UdpDropReason::TproxySelf);
             return;
         }
         if !self.state.config.is_udp_port_allowed(orig_dst.port()) {
-            self.state.health.inc_udp_drop();
+            self.state.health.inc_udp_drop(UdpDropReason::TproxyPortDenied);
             self.state.events.record(RouteEvent {
                 protocol: "TPROXY-UDP".to_string(),
                 host: orig_dst.ip().to_string(),
@@ -321,7 +322,7 @@ impl TProxyUdpManager {
         }
 
         let Some(flow) = self.get_or_create_flow(client_addr, orig_dst) else {
-            self.state.health.inc_udp_drop();
+            self.state.health.inc_udp_drop(UdpDropReason::TproxyClosed);
             return;
         };
         flow.handle_packet(payload).await;
@@ -620,7 +621,7 @@ impl TProxyUdpFlow {
         );
 
         if decision.mode == RouteMode::Block {
-            self.mgr.state.health.inc_udp_drop();
+            self.mgr.state.health.inc_udp_drop(UdpDropReason::TproxyRule);
             self.mgr.state.traffic.inc_blocked();
             self.record_rate_limited_event(&dst_host, "block", &decision.reason, "");
             return;
@@ -637,7 +638,7 @@ impl TProxyUdpFlow {
         let mut fallback_from_proxy = false;
         if decision.mode == RouteMode::ProxyOnly && !decision.proxy_name.is_empty() {
             let Ok(pkt) = encode_socks_udp_packet(&dst_host, dst_port, payload) else {
-                self.mgr.state.health.inc_udp_drop();
+                self.mgr.state.health.inc_udp_drop(UdpDropReason::TproxyEncode);
                 return;
             };
             match self
@@ -648,7 +649,7 @@ impl TProxyUdpFlow {
                     self.record_event_once(&url, "proxy", &decision.reason, &srv_label);
                 }
                 Err(e) => {
-                    self.mgr.state.health.inc_udp_drop();
+                    self.mgr.state.health.inc_udp_drop(UdpDropReason::TproxyUpstream);
                     self.mgr.state.faults.record(
                         "tproxy-udp",
                         &url.host_port,
@@ -669,7 +670,7 @@ impl TProxyUdpFlow {
         if decision.mode == RouteMode::ProxyOnly || decision.mode == RouteMode::ProxyWithDirectFallback {
             if has_parent {
                 let Ok(pkt) = encode_socks_udp_packet(&dst_host, dst_port, payload) else {
-                    self.mgr.state.health.inc_udp_drop();
+                    self.mgr.state.health.inc_udp_drop(UdpDropReason::TproxyEncode);
                     return;
                 };
                 match self.send_via_proxy_pool("", &dst_host, &pkt, payload.len()).await {
@@ -678,7 +679,7 @@ impl TProxyUdpFlow {
                         return;
                     }
                     Err(e) if decision.mode == RouteMode::ProxyOnly => {
-                        self.mgr.state.health.inc_udp_drop();
+                        self.mgr.state.health.inc_udp_drop(UdpDropReason::TproxyUpstream);
                         self.mgr.state.faults.record(
                             "tproxy-udp",
                             &url.host_port,
@@ -698,14 +699,14 @@ impl TProxyUdpFlow {
                     }
                 }
             } else if decision.mode == RouteMode::ProxyOnly {
-                self.mgr.state.health.inc_udp_drop();
+                self.mgr.state.health.inc_udp_drop(UdpDropReason::TproxyNoParent);
                 self.record_rate_limited_event(&dst_host, "failed", &decision.reason, "no parent proxy");
                 return;
             }
         }
 
         if let Err(e) = self.send_via_direct(payload).await {
-            self.mgr.state.health.inc_udp_drop();
+            self.mgr.state.health.inc_udp_drop(UdpDropReason::TproxyDirect);
             self.mgr
                 .state
                 .faults
@@ -1433,6 +1434,14 @@ mod tests {
         )
         .await;
         assert_eq!(mgr.flow_count(), 0);
+        let snapshot = state.health.snapshot(0);
+        let json = serde_json::to_value(snapshot).unwrap();
+        assert_eq!(json["udpDroppedPackets"], 2);
+        assert_eq!(json["udpDropsByReason"]["tproxySelf"], 1);
+        assert_eq!(json["udpDropsByReason"]["tproxyPortDenied"], 1);
+        state.health.reset_counters();
+        assert!(state.health.snapshot(0).udp_drops_by_reason.is_empty());
+        assert_eq!(state.health.snapshot(0).udp_dropped_packets, 0);
 
         mgr.close().await;
     }
@@ -1541,6 +1550,7 @@ mod tests {
         assert_eq!(state.traffic.snapshot().blocked_requests, 2);
         mgr.handle_packet(cli2, dst1, &frags[0]).await;
         assert_eq!(state.traffic.snapshot().blocked_requests, 4);
+        assert_eq!(state.health.snapshot(0).udp_drops_by_reason[&UdpDropReason::TproxyRule], 4);
 
         // 3. Timeout fallback: incomplete fragment flushes cleanly after tproxy_sniff_timeout
         let echo_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
