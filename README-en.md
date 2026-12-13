@@ -2,7 +2,7 @@
 
 xRouter is an intelligent HTTP / SOCKS5 / Mixed / TPROXY routing proxy server built in Rust. It automatically detects unreachable or disrupted direct connections and dynamically routes only affected traffic through upstream proxies, paired with custom rulesets and an embedded Web diagnostics dashboard.
 
-Current version: V1.3 (`1.3.3`)
+Current version: V1.3 (`1.3.4`)
 
 ## Features
 
@@ -234,6 +234,8 @@ xRouter evolved from [cow](https://github.com/cyfdecyf/cow) created by [@cyfdecy
 ### DNS request validation
 
 The built-in DNS service validates UDP and TCP requests before routing. It supports standard single-question IN queries with an optional EDNS(0) OPT record. Malformed, URL-shaped or unsupported requests are silently dropped over UDP or disconnected over TCP and counted separately in `dns.rejectedQueries`. Valid .lan and DNS-SD queries still follow routing rules.
+
+For direct and default routes, names ending in `.lan` (including service discovery and search suffix queries) use only direct resolvers configured by local or private IP in the selected group. To resolve names such as `printer.lan`, configure your LAN resolver in `servers.direct`. Without an eligible resolver, xRouter immediately returns NOERROR with an empty answer. Explicit proxy and block routes are unchanged.
 
 ### DNS connection reuse
 

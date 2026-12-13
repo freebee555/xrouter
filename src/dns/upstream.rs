@@ -765,7 +765,11 @@ pub async fn query_upstream_group(
 ) -> Result<Vec<u8>> {
     let dns_cfg = &state.config.dns;
     let (servers, group_label) = select_servers_for_plan(dns_cfg, plan, state.config.always_proxy);
-    if servers.is_empty() {
+    // The wire parser normalizes case and drops the trailing root dot.
+    // Keep explicit proxy routes intact, including their no-direct-fallback policy.
+    let local_only = matches!(plan.group, DnsUpstreamGroup::Direct | DnsUpstreamGroup::Default)
+        && q.qname.ends_with(".lan");
+    if servers.is_empty() && !local_only {
         return Err(CowError::Message(format!(
             "no dns upstream server configured for group {group_label}"
         )));
@@ -790,6 +794,11 @@ pub async fn query_upstream_group(
             state.config.always_proxy,
             has_default_parent,
         );
+        if local_only
+            && (detour != EffectiveDetour::Direct || !crate::url::host_is_ip(&srv.host).1)
+        {
+            continue;
+        }
         let eff_strategy = srv.effective_strategy(dns_cfg.strategy);
         match query_with_strategy(
             state,
@@ -818,6 +827,11 @@ pub async fn query_upstream_group(
         }
     }
 
+    // No local resolver configured. Answer immediately without claiming the
+    // name does not exist. Preserve errors from actual LAN resolver attempts.
+    if local_only && last_err.is_none() {
+        return Ok(build_nodata_response(raw_query, q));
+    }
     Err(last_err.unwrap_or_else(|| CowError::Message("all dns upstream servers failed".into())))
 }
 

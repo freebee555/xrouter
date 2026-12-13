@@ -2,7 +2,7 @@
 
 xRouter 是一个基于 Rust 构建的智能 HTTP / SOCKS5 / Mixed / TPROXY 路由代理服务器，能够自动识别直连受阻或不可达的站点，并仅对需要转发的流量动态调度上游代理，同时支持自定义规则集分流与内置 Web 状态诊断面板。
 
-当前版本：V1.3 (`1.3.3`)
+当前版本：V1.3 (`1.3.4`)
 
 ## 核心功能
 
@@ -248,6 +248,8 @@ xRouter 将连接被重置、连接超时、首包读取超时、TLS 握手注�
 - **多协议上游与独立 `detour` / 查询策略**：支持 `https://`（DoH）、`tls://`（DoT）、`tcp://`、`udp://`，支持指定 `sni` / `serverName`、`bootstrap` 解析、每条上游独立 `detour`（`"direct"`、`"proxy"`、命名代理如 `"proxy1"` 或 `"follow"` 跟随命中规则的命名代理），以及每条上游独立的 IP 协议查询策略 `strategy`（`"ipv4_only"`、`"ipv6_only"`、`"prefer_ipv4"`、`"prefer_ipv6"`，亦可在 `"dns"` 顶层设默认 `strategy`）。
 - **严格防 DNS 泄漏**：与代理引擎共享 `direct` / `proxy` / `block` / `ruleSet` / 私网及本地直连 / `alwaysProxy` 规则判定。判定走代理的域名严格只查询 `servers.proxy` → `servers.default`，**绝不回退到 `servers.direct` 或系统 `/etc/resolv.conf`**，且自动剥离 EDNS Client Subnet（ECS），失败直接返回 `SERVFAIL`。
 内置 DNS 在分流前校验 UDP 和 TCP 请求，仅接受单问题 IN 类标准查询，可带一条 EDNS(0) OPT 记录。格式错误、包含网址的查询及不支持的请求会被拒绝，UDP 静默丢弃，TCP 关闭连接。Web 面板和 `dns.rejectedQueries` 单独计数。合法的 `.lan` 和 DNS-SD 查询仍按规则处理。
+
+对于直连和默认分组，所有以 `.lan` 结尾的查询（包括服务发现和搜索域补全）只发往所选分组中以本地或私网 IP 配置的直连 DNS。若需要解析 `printer.lan` 等主机名，请在 `servers.direct` 中配置能解析它们的局域网 DNS。没有符合条件的服务器时，立即返回 NOERROR 空答案（NODATA）。显式代理、屏蔽规则不受影响。
 
 - **DNS 长连接复用**：DoH（HTTP/1.1 Keep-Alive）、DoT 和 TCP DNS 自动复用连接，减少 TCP / SOCKS5 / TLS 握手。按 DNS 地址、TLS 名称和实际出站路径隔离；每条连接同时处理一个查询。每个连接池键最多保留 8 条空闲连接，全局最多 64 条，空闲 30 秒后回收。复用连接失效时，普通 DNS 查询在原出站路径上新建连接重试一次；规则重载、网络重置或切换首选代理会清理相应连接池。无需增加配置。
 - **高性能缓存**：内置 LRU + Singleflight 并发合并缓存，自动按剩余 TTL 递减改写响应包，支持正负缓存、`minTtl`/`maxTtl`/`negativeTtl` 与 `serveStale`，规则更新或 Web UI 纠偏后自动失效。

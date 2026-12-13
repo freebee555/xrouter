@@ -347,3 +347,57 @@ async fn incomplete_idle_response_is_discarded_before_retry() {
     partial.abort();
     task.abort();
 }
+
+#[tokio::test]
+async fn lan_names_avoid_public_dns_and_preserve_local_resolvers() {
+    use crate::dns::wire::build_nodata_response;
+    let mut cfg = state().config.clone();
+    let mut external = server_config(DnsProto::Udp, 53);
+    external.host = "192.0.2.1".into();
+    cfg.dns.timeout = Duration::from_millis(500);
+    cfg.dns.servers.direct = vec![external];
+    let public_only = AppState::build(cfg.clone()).unwrap();
+    for (name, qtype) in [
+        ("lb._dns-sd._udp.LAN", 12),
+        ("db._dns-sd._udp.lan", 12),
+        ("clientservices.googleapis.com.lan", 1),
+        ("baidu.com.lan", 28),
+        ("printer.lan", 1),
+    ] {
+        let query = build_dns_query(name, qtype);
+        for tcp in [false, true] {
+            let answer = public_only.dns.handle_query(&public_only, &query, tcp).await.unwrap();
+            let q = crate::dns::wire::parse_dns_question(&query).unwrap();
+            assert_eq!(answer, build_nodata_response(&query, &q));
+        }
+    }
+    assert!(public_only.faults.list("").is_empty());
+    assert_eq!(public_only.dns.stats.failed_queries.load(Ordering::Relaxed), 0);
+    assert_eq!(public_only.dns.stats.rejected_queries.load(Ordering::Relaxed), 0);
+    // Direct routes also use the default server list when the direct list is empty.
+    cfg.dns.servers.default = std::mem::take(&mut cfg.dns.servers.direct);
+    let fallback = AppState::build(cfg.clone()).unwrap();
+    let query = build_dns_query("clientservices.googleapis.com.lan", 1);
+    let q = crate::dns::wire::parse_dns_question(&query).unwrap();
+    let answer = fallback.dns.handle_query(&fallback, &query, false).await.unwrap();
+    assert_eq!(answer, build_nodata_response(&query, &q));
+    assert!(fallback.faults.list("").is_empty());
+
+    let local = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    cfg.dns.servers.default.push(server_config(DnsProto::Udp, local.local_addr().unwrap().port()));
+    let mixed = AppState::build(cfg).unwrap();
+    let request = build_dns_query("lb._dns-sd._udp.lan", 12);
+    let expected = request.clone();
+    let mock = tokio::spawn(async move {
+        let mut buf = [0; 512];
+        let (n, peer) = local.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], &expected);
+        let q = crate::dns::wire::parse_dns_question(&expected).unwrap();
+        let reply = crate::dns::wire::build_error_response(&expected, &q, 3);
+        local.send_to(&reply, peer).await.unwrap();
+    });
+    let answer = mixed.dns.handle_query(&mixed, &request, false).await.unwrap();
+    assert_eq!(answer[3] & 15, 3);
+    assert!(mixed.faults.list("").is_empty());
+    mock.await.unwrap();
+}
