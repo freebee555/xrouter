@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicI32, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -18,13 +18,29 @@ udp_drop_reasons!(
     TproxyBusy, TproxyReceive, TproxyInvalidPort, TproxySelf, TproxyPortDenied,
     TproxyClosed, TproxyRule, TproxyEncode, TproxyUpstream, TproxyNoParent, TproxyDirect,
     SocksSessionLimit, SocksSource, SocksMalformed, SocksPortDenied, SocksRule,
-    SocksUpstream, SocksNoParent, SocksResolve, SocksDirect,
+    SocksUpstream, SocksNoParent, SocksResolve, SocksDirect, TproxyUnmatched,
+    TproxyFlowLimit, TproxyClientLimit, SocksClientLimit,
 );
+
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TcpRejections {
+    pub global: i64,
+    pub client: i64,
+    pub handshake: i64,
+    pub client_handshake: i64,
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RuntimeMetricsSnapshot {
     #[serde(rename = "activeTcpConns")]
     pub active_tcp_conns: i32,
+    #[serde(default, rename = "pendingHandshakes")]
+    pub pending_handshakes: u32,
+    #[serde(default, rename = "tcpRejections")]
+    pub tcp_rejections: TcpRejections,
+    #[serde(default, rename = "udpLimitRejected")]
+    pub udp_limit_rejected: i64,
     #[serde(rename = "activeUdpFlows")]
     pub active_udp_flows: i64,
     #[serde(rename = "activeSocksUdpSessions")]
@@ -33,17 +49,17 @@ pub struct RuntimeMetricsSnapshot {
     pub active_tproxy_udp_flows: i64,
     #[serde(rename = "activeTproxySharedUpstreams")]
     pub active_tproxy_shared_upstreams: i64,
-    pub goroutines: usize,
-    #[serde(rename = "memAllocBytes")]
-    pub mem_alloc_bytes: u64,
-    #[serde(rename = "memSysBytes")]
-    pub mem_sys_bytes: u64,
-    #[serde(rename = "memHeapInuseBytes")]
-    pub mem_heap_inuse_bytes: u64,
-    #[serde(rename = "memNumGC")]
-    pub mem_num_gc: u32,
+    #[serde(default, rename = "activeTproxyDedicatedUpstreams")]
+    pub active_tproxy_dedicated_upstreams: i64,
+    pub resources: super::resources::Resources,
     #[serde(rename = "udpDroppedPackets")]
     pub udp_dropped_packets: i64,
+    #[serde(default, rename = "udpRuleBlockedPackets")]
+    pub udp_rule_blocked_packets: i64,
+    #[serde(default, rename = "udpPolicyRejectedPackets")]
+    pub udp_policy_rejected_packets: i64,
+    #[serde(default, rename = "udpErrorPackets")]
+    pub udp_error_packets: i64,
     #[serde(default, rename = "udpDropsByReason")]
     pub udp_drops_by_reason: BTreeMap<UdpDropReason, i64>,
     #[serde(default, rename = "quicBlockedPackets")]
@@ -60,16 +76,14 @@ pub struct RuntimeMetricsSnapshot {
 
 #[derive(Debug, Default)]
 pub struct RuntimeHealth {
-    active_clients: AtomicI32,
-    active_socks_udp_sessions: AtomicI64,
-    active_tproxy_udp_flows: AtomicI64,
+    pub(crate) usage: parking_lot::Mutex<crate::inbound::limits::Usage>,
     active_tproxy_shared_upstreams: AtomicI64,
-    active_tasks: AtomicI64,
+    active_tproxy_dedicated_upstreams: AtomicI64,
+    pub(crate) monitor: super::resources::Monitor,
     quic_blocked_packets: AtomicI64,
     udp_drops: [AtomicI64; DROP_REASONS.len()],
     udp_reply_failures: AtomicI64,
     tcp_accept_errors: AtomicI64,
-    tcp_rejected_clients: AtomicI64,
 }
 
 impl RuntimeHealth {
@@ -77,44 +91,10 @@ impl RuntimeHealth {
         Self::default()
     }
 
-    pub fn inc_cli(&self) -> i32 {
-        self.active_clients.fetch_add(1, Ordering::Relaxed) + 1
-    }
-    pub fn dec_cli(&self) -> i32 {
-        self.active_clients.fetch_sub(1, Ordering::Relaxed) - 1
-    }
     pub fn active_cli(&self) -> i32 {
-        self.active_clients.load(Ordering::Relaxed).max(0)
+        self.usage.lock().total.tcp as i32
     }
 
-    pub fn inc_socks_udp(&self) -> i64 {
-        self.active_socks_udp_sessions.fetch_add(1, Ordering::Relaxed) + 1
-    }
-    pub fn dec_socks_udp(&self) -> i64 {
-        self.active_socks_udp_sessions.fetch_sub(1, Ordering::Relaxed) - 1
-    }
-    pub fn try_acquire_socks_udp_slot(&self, max_sessions: i64) -> bool {
-        loop {
-            let cur = self.active_socks_udp_sessions.load(Ordering::Acquire);
-            if max_sessions > 0 && cur >= max_sessions {
-                return false;
-            }
-            if self
-                .active_socks_udp_sessions
-                .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return true;
-            }
-        }
-    }
-
-    pub fn inc_tproxy_flow(&self) -> i64 {
-        self.active_tproxy_udp_flows.fetch_add(1, Ordering::Relaxed) + 1
-    }
-    pub fn dec_tproxy_flow(&self) -> i64 {
-        self.active_tproxy_udp_flows.fetch_sub(1, Ordering::Relaxed) - 1
-    }
     pub fn inc_tproxy_shared(&self) -> i64 {
         self.active_tproxy_shared_upstreams.fetch_add(1, Ordering::Relaxed) + 1
     }
@@ -122,11 +102,11 @@ impl RuntimeHealth {
         self.active_tproxy_shared_upstreams.fetch_sub(1, Ordering::Relaxed) - 1
     }
 
-    pub fn inc_task(&self) -> i64 {
-        self.active_tasks.fetch_add(1, Ordering::Relaxed) + 1
+    pub fn inc_tproxy_dedicated(&self) {
+        self.active_tproxy_dedicated_upstreams.fetch_add(1, Ordering::Relaxed);
     }
-    pub fn dec_task(&self) -> i64 {
-        self.active_tasks.fetch_sub(1, Ordering::Relaxed) - 1
+    pub fn dec_tproxy_dedicated(&self) {
+        self.active_tproxy_dedicated_upstreams.fetch_sub(1, Ordering::Relaxed);
     }
 
     pub fn inc_quic_block(&self) {
@@ -141,10 +121,6 @@ impl RuntimeHealth {
     pub fn inc_tcp_accept_err(&self) -> i64 {
         self.tcp_accept_errors.fetch_add(1, Ordering::Relaxed) + 1
     }
-    pub fn inc_tcp_reject(&self) -> i64 {
-        self.tcp_rejected_clients.fetch_add(1, Ordering::Relaxed) + 1
-    }
-
     pub fn reset_counters(&self) {
         self.quic_blocked_packets.store(0, Ordering::Relaxed);
         for counter in &self.udp_drops {
@@ -152,73 +128,58 @@ impl RuntimeHealth {
         }
         self.udp_reply_failures.store(0, Ordering::Relaxed);
         self.tcp_accept_errors.store(0, Ordering::Relaxed);
-        self.tcp_rejected_clients.store(0, Ordering::Relaxed);
+        self.usage.lock().rejections = TcpRejections::default();
     }
 
     pub fn snapshot(&self, fault_count: usize) -> RuntimeMetricsSnapshot {
-        let socks_udp = self.active_socks_udp_sessions.load(Ordering::Relaxed).max(0);
-        let tproxy_flows = self.active_tproxy_udp_flows.load(Ordering::Relaxed).max(0);
+        let (counts, rejected) = {
+            let usage = self.usage.lock();
+            (usage.total, usage.rejections)
+        };
+        let socks_udp = i64::from(counts.socks);
+        let tproxy_flows = i64::from(counts.tproxy);
         let tproxy_shared = self
             .active_tproxy_shared_upstreams
             .load(Ordering::Relaxed)
             .max(0);
-        let tcp_conns = self.active_cli();
-        let rss = process_rss_bytes();
-        let tasks = self.active_tasks.load(Ordering::Relaxed).max(0) as usize;
-        let goroutines = tasks.max((tcp_conns as usize) + (socks_udp as usize) + (tproxy_flows as usize));
-
+        let tcp_conns = counts.tcp as i32;
         let udp_drops_by_reason: BTreeMap<_, _> = DROP_REASONS
             .iter()
             .map(|&reason| (reason, self.udp_drops[reason as usize].load(Ordering::Relaxed)))
             .filter(|(_, n)| *n > 0)
             .collect();
+        // Preserve the pre-1.3.6 aggregate for existing API consumers.
+        let (mut rules, mut policy, mut errors, mut limits) = (0, 0, 0, 0);
+        for (reason, count) in &udp_drops_by_reason {
+            use UdpDropReason::*;
+            match reason {
+                TproxyRule | SocksRule => rules += count,
+                TproxySelf | TproxyPortDenied | SocksPortDenied => policy += count,
+                TproxyFlowLimit | TproxyClientLimit | SocksSessionLimit | SocksClientLimit => limits += count,
+                _ => errors += count,
+            }
+        }
         RuntimeMetricsSnapshot {
             active_tcp_conns: tcp_conns,
             active_udp_flows: socks_udp + tproxy_flows,
             active_socks_udp_sessions: socks_udp,
             active_tproxy_udp_flows: tproxy_flows,
             active_tproxy_shared_upstreams: tproxy_shared,
-            goroutines,
-            mem_alloc_bytes: rss,
-            mem_sys_bytes: rss,
-            mem_heap_inuse_bytes: rss,
-            mem_num_gc: 0,
+            active_tproxy_dedicated_upstreams: self.active_tproxy_dedicated_upstreams.load(Ordering::Relaxed),
+            resources: self.monitor.snapshot(),
             quic_blocked_packets: self.quic_blocked_packets.load(Ordering::Relaxed),
-            udp_dropped_packets: udp_drops_by_reason.values().sum(),
+            udp_dropped_packets: rules + policy + errors + limits,
+            udp_limit_rejected: limits,
+            udp_rule_blocked_packets: rules,
+            udp_policy_rejected_packets: policy,
+            udp_error_packets: errors,
             udp_drops_by_reason,
             udp_reply_failures: self.udp_reply_failures.load(Ordering::Relaxed),
             tcp_accept_errors: self.tcp_accept_errors.load(Ordering::Relaxed),
-            tcp_rejected_clients: self.tcp_rejected_clients.load(Ordering::Relaxed),
+            tcp_rejected_clients: rejected.global + rejected.client + rejected.handshake + rejected.client_handshake,
+            tcp_rejections: rejected,
+            pending_handshakes: counts.pending,
             fault_count,
         }
-    }
-}
-
-fn process_rss_bytes() -> u64 {
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(s) = std::fs::read_to_string("/proc/self/statm") {
-            let mut parts = s.split_whitespace();
-            let _total = parts.next();
-            if let Some(res_pages) = parts.next().and_then(|v| v.parse::<u64>().ok()) {
-                return res_pages.saturating_mul(4096);
-            }
-        }
-        0
-    }
-    #[cfg(target_os = "macos")]
-    {
-        // Best-effort getrusage maxrss on macOS (bytes)
-        unsafe {
-            let mut ru: libc::rusage = std::mem::zeroed();
-            if libc::getrusage(libc::RUSAGE_SELF, &mut ru) == 0 && ru.ru_maxrss > 0 {
-                return ru.ru_maxrss as u64;
-            }
-        }
-        0
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        0
     }
 }

@@ -76,28 +76,55 @@ pub fn decode_dns_name(pkt: &[u8], start: usize) -> Option<(String, usize)> {
 }
 
 fn skip_dns_name(pkt: &[u8], mut pos: usize) -> Option<usize> {
-    let mut jumps = 0usize;
-    while pos < pkt.len() {
-        let len = pkt[pos];
-        if (len & 0xC0) == 0xC0 {
-            if pos + 2 > pkt.len() {
+    let mut end = None;
+    let mut expanded = 1;
+    let mut jumps = 0;
+    loop {
+        let len = *pkt.get(pos)? as usize;
+        if len == 0 {
+            return Some(end.unwrap_or(pos + 1));
+        }
+        if len & 0xc0 == 0xc0 {
+            let target = ((len & 63) << 8) | *pkt.get(pos + 1)? as usize;
+            jumps += 1;
+            if target < 12 || target >= pos || jumps > 64 {
                 return None;
             }
-            return Some(pos + 2);
-        }
-        if (len & 0xC0) != 0 {
-            return None;
-        }
-        if len == 0 {
-            return Some(pos + 1);
-        }
-        pos += 1 + (len as usize);
-        jumps += 1;
-        if jumps > 64 {
-            return None;
+            end.get_or_insert(pos + 2);
+            pos = target;
+        } else {
+            expanded += 1 + len;
+            if len > 63 || expanded > 255 {
+                return None;
+            }
+            pos += len + 1;
         }
     }
-    None
+}
+
+/// Query is already validated or built locally. Compare the encoded labels
+/// separately from the binary QTYPE/QCLASS fields.
+pub(crate) fn validate_response(query: &[u8], pkt: &[u8]) -> Result<DnsResponseMeta> {
+    let invalid = || CowError::Message("DNS response does not match query".into());
+    let end = skip_dns_name(query, 12).ok_or_else(invalid)?;
+    if query.len() < end + 4 || pkt.len() < end + 4
+        || pkt[..2] != query[..2] || pkt[2] & 0xf8 != 0x80 || pkt[3] & 0x40 != 0
+        || pkt[4..6] != [0, 1] || !pkt[12..end].eq_ignore_ascii_case(&query[12..end])
+        || pkt[end..end + 4] != query[end..end + 4]
+    {
+        return Err(invalid());
+    }
+    extract_response_meta(pkt)
+}
+
+fn valid_options(mut data: &[u8]) -> bool {
+    while !data.is_empty() {
+        if data.len() < 4 { return false; }
+        let len = u16::from_be_bytes([data[2], data[3]]) as usize;
+        let Some(rest) = data.get(4 + len..) else { return false; };
+        data = rest;
+    }
+    true
 }
 
 /// Only single-question Internet lookups, optionally with one EDNS(0) OPT.
@@ -187,7 +214,7 @@ pub fn extract_response_meta(pkt: &[u8]) -> Result<DnsResponseMeta> {
     }
     let id = u16::from_be_bytes([pkt[0], pkt[1]]);
     let tc = (pkt[2] & 0x02) != 0;
-    let rcode = pkt[3] & 0x0F;
+    let mut rcode = pkt[3] & 0x0F;
     let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]);
     let ancount = u16::from_be_bytes([pkt[6], pkt[7]]);
     let nscount = u16::from_be_bytes([pkt[8], pkt[9]]);
@@ -205,19 +232,38 @@ pub fn extract_response_meta(pkt: &[u8]) -> Result<DnsResponseMeta> {
     }
 
     let mut min_ttl: Option<u32> = None;
-    for _ in 0..(ancount as usize + nscount as usize) {
-        let Some(next) = skip_dns_name(pkt, pos) else {
-            break;
-        };
-        if next + 10 > pkt.len() {
-            break;
-        }
+    let invalid = || CowError::Message("malformed DNS response record".into());
+    let primary = ancount as usize + nscount as usize;
+    let mut opt = false;
+    for index in 0..primary + arcount as usize {
+        let next = skip_dns_name(pkt, pos).ok_or_else(invalid)?;
+        if next + 10 > pkt.len() { return Err(invalid()); }
         let rtype = u16::from_be_bytes([pkt[next], pkt[next + 1]]);
         let ttl = u32::from_be_bytes([pkt[next + 4], pkt[next + 5], pkt[next + 6], pkt[next + 7]]);
         let rdlen = u16::from_be_bytes([pkt[next + 8], pkt[next + 9]]) as usize;
         let rdata_start = next + 10;
-        if rdata_start + rdlen > pkt.len() {
-            break;
+        let end = rdata_start + rdlen;
+        let data = pkt.get(rdata_start..end).ok_or_else(invalid)?;
+        let valid = match rtype {
+            1 => rdlen == 4,
+            28 => rdlen == 16,
+            2 | 5 | 12 | 39 => skip_dns_name(pkt, rdata_start) == Some(end),
+            15 => rdlen >= 3 && skip_dns_name(pkt, rdata_start + 2) == Some(end),
+            33 => rdlen >= 7 && skip_dns_name(pkt, rdata_start + 6) == Some(end),
+            6 => skip_dns_name(pkt, rdata_start)
+                .and_then(|p| skip_dns_name(pkt, p))
+                .is_some_and(|p| p + 20 == end),
+            41 => {
+                if opt || index < primary || pkt[pos] != 0 { return Err(invalid()); }
+                opt = true;
+                // Never cache an extended error as a successful response.
+                if ttl >> 24 != 0 { rcode = 255; }
+                valid_options(data)
+            }
+            _ => true,
+        };
+        if !valid || (index < primary && pkt[next + 2..next + 4] != [0, 1]) {
+            return Err(invalid());
         }
         if rtype != 41 {
             let eff_ttl = if rtype == 6 && rdlen >= 20 {
@@ -236,6 +282,7 @@ pub fn extract_response_meta(pkt: &[u8]) -> Result<DnsResponseMeta> {
         pos = rdata_start + rdlen;
     }
 
+    if pos != pkt.len() { return Err(invalid()); }
     Ok(DnsResponseMeta {
         id,
         rcode,

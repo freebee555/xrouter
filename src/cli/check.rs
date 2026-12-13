@@ -8,7 +8,7 @@ use crate::config::parser::parse_config_file;
 use crate::config::{is_proxy_rule_action, DnsProto, ListenConfig, ParentKind};
 use crate::route::sitestat::{parse_site_cidr, read_user_site_lists};
 use crate::ruleset::{
-    parse_ruleset_bytes, read_file_limited, rule_cache_file_path, CompiledRuleSet,
+    parse_ruleset_bytes, read_file_limited, rule_cache_file_path,
     MAX_RULESET_DOWNLOAD_BYTES,
 };
 use crate::upstream::{ParentManager, ParentProxyImpl};
@@ -392,15 +392,6 @@ pub fn run_config_check(rc_path: &str) -> CheckReport {
         };
         match parse_ruleset_bytes(&data, &rs.format) {
             Ok((rules, actual_fmt)) => {
-                let cs = CompiledRuleSet {
-                    cfg: rs.clone(),
-                    actual_fmt: actual_fmt.clone(),
-                    rules: std::sync::Arc::new(rules),
-                    loaded: true,
-                    last_updated: None,
-                    last_error: String::new(),
-                    hits: std::sync::atomic::AtomicI64::new(0),
-                };
                 report.add_ok(
                     "ruleset",
                     format!(
@@ -408,7 +399,7 @@ pub fn run_config_check(rc_path: &str) -> CheckReport {
                         rs.name,
                         rs.action.as_str(),
                         actual_fmt,
-                        cs.entry_count()
+                        rules.iter().map(|r| r.entry_count()).sum::<usize>()
                     ),
                 );
             }

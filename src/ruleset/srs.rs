@@ -1,7 +1,7 @@
 use std::io::{BufReader, Read};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use flate2::read::ZlibDecoder;
+use flate2::{Decompress, FlushDecompress, Status};
 
 use crate::error::{CowError, Result};
 use crate::ruleset::compiled::{normalize_ip_ranges, CompiledRule, IpAddrRange};
@@ -135,7 +135,8 @@ impl<R: Read> SrsReader<R> {
 
     fn read_var_string(&mut self) -> Result<String> {
         let b = self.read_var_bytes(1 << 20)?;
-        String::from_utf8(b).map_err(|e| CowError::Config(format!("invalid UTF-8 in SRS string: {e}")))
+        String::from_utf8(b)
+            .map_err(|e| CowError::Config(format!("invalid UTF-8 in SRS string: {e}")))
     }
 
     fn read_string_slice(&mut self) -> Result<Vec<String>> {
@@ -376,6 +377,46 @@ fn read_srs_default_rule<R: Read>(sr: &mut SrsReader<R>) -> Result<CompiledRule>
     Ok(r)
 }
 
+// Require a complete zlib stream, including its checksum. An ordinary
+// Read adapter can also report EOF when the input ends before StreamEnd.
+struct StrictZlib<'a> {
+    input: &'a [u8],
+    decoder: Decompress,
+    done: bool,
+}
+
+impl Read for StrictZlib<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        while !self.done && !out.is_empty() {
+            let start = self.decoder.total_in() as usize;
+            let before = self.decoder.total_out();
+            let status =
+                self.decoder
+                    .decompress(&self.input[start..], out, FlushDecompress::None)?;
+            let count = (self.decoder.total_out() - before) as usize;
+            let end = self.decoder.total_in() as usize;
+            if status == Status::StreamEnd {
+                if end != self.input.len() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "trailing SRS bytes",
+                    ));
+                }
+                self.done = true;
+            } else if count == 0 && end == start {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "incomplete SRS stream",
+                ));
+            }
+            if count != 0 {
+                return Ok(count);
+            }
+        }
+        Ok(0)
+    }
+}
+
 pub fn parse_srs_ruleset(data: &[u8]) -> Result<Vec<CompiledRule>> {
     if data.len() < 4 || &data[..3] != b"SRS" {
         return Err(CowError::Config("invalid SRS magic header".into()));
@@ -386,7 +427,12 @@ pub fn parse_srs_ruleset(data: &[u8]) -> Result<Vec<CompiledRule>> {
             "unsupported SRS format version {ver}"
         )));
     }
-    let zr = ZlibDecoder::new(&data[4..]).take(SRS_MAX_DECOMPRESSED_BYTES);
+    let zr = StrictZlib {
+        input: &data[4..],
+        decoder: Decompress::new(true),
+        done: false,
+    }
+    .take(SRS_MAX_DECOMPRESSED_BYTES + 1);
     let mut sr = SrsReader::new(zr);
     let rule_count = sr.read_uvarint()?;
     if rule_count > 100_000 {
@@ -399,6 +445,9 @@ pub fn parse_srs_ruleset(data: &[u8]) -> Result<Vec<CompiledRule>> {
         let rule = read_srs_rule(&mut sr, 0)
             .map_err(|e| CowError::Config(format!("read SRS rule #{i}: {e}")))?;
         rules.push(rule);
+    }
+    if sr.r.read(&mut [0u8; 1])? != 0 || sr.r.get_ref().limit() == 0 {
+        return Err(CowError::Config("trailing or oversized SRS payload".into()));
     }
     Ok(rules)
 }

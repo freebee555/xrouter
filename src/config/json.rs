@@ -9,7 +9,7 @@ use crate::config::parser::{
     parse_parent_proxy_url,
 };
 use crate::config::{
-    format_go_duration, parse_dns_server_address, parse_dns_strategy, parse_go_duration,
+    format_duration, parse_dns_server_address, parse_dns_strategy, parse_duration,
     parse_port_allow_entry, parse_proxy_name, parse_rule_action, Config, DnsBlockResponse,
     DnsCacheConfig, DnsConfig, DnsProto, DnsServerConfig, DnsServersConfig, DnsStrategy,
     ListenConfig, ParentKind, ParentProxyConfig, PortRange, RuleSetConfig, DEFAULT_DNS_PORT,
@@ -202,6 +202,10 @@ pub struct JsonDnsCache {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct JsonDns {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_clients: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_queries_per_second: Option<u32>,
     #[serde(default)]
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -227,6 +231,8 @@ pub struct JsonDns {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct JsonConfig {
+    #[serde(default)]
+    pub limits: super::Limits,
     #[serde(default)]
     pub inbounds: Vec<JsonInbound>,
     #[serde(default)]
@@ -348,6 +354,9 @@ pub fn parse_json_config_str(content: &str, cfg: &mut Config, cmd_has_listen: bo
     let jc: JsonConfig = serde_json::from_str(&clean)
         .map_err(|e| CowError::Config(format!("invalid JSON config: {e}")))?;
 
+    jc.limits.validate()?;
+    cfg.limits = jc.limits;
+
     if !cmd_has_listen {
         for inb in &jc.inbounds {
             let proto = inb.kind.trim().to_ascii_lowercase();
@@ -454,13 +463,13 @@ pub fn parse_json_config_str(content: &str, cfg: &mut Config, cmd_has_listen: bo
         cfg.always_proxy = v;
     }
     if let Some(ref s) = jc.routing.race_delay {
-        cfg.race_delay = parse_go_duration(s)?;
+        cfg.race_delay = parse_duration(s)?;
     }
     if let Some(ref s) = jc.routing.dial_timeout {
-        cfg.dial_timeout = parse_go_duration(s)?;
+        cfg.dial_timeout = parse_duration(s)?;
     }
     if let Some(ref s) = jc.routing.read_timeout {
-        cfg.read_timeout = parse_go_duration(s)?;
+        cfg.read_timeout = parse_duration(s)?;
     }
     if let Some(v) = jc.routing.detect_ssl_err {
         cfg.detect_ssl_err = v;
@@ -525,7 +534,7 @@ pub fn parse_json_config_str(content: &str, cfg: &mut Config, cmd_has_listen: bo
         }
     }
     if let Some(ref s) = jc.routing.rule_update_interval {
-        cfg.rule_update_interval = parse_go_duration(s)?;
+        cfg.rule_update_interval = parse_duration(s)?;
     }
     if let Some(ref s) = jc.routing.rule_cache_dir {
         if !s.trim().is_empty() {
@@ -614,7 +623,7 @@ pub fn parse_json_config_str(content: &str, cfg: &mut Config, cmd_has_listen: bo
         cfg.quic_policy = policy;
     }
     if let Some(ref s) = jc.tproxy.sniff_timeout {
-        let d = parse_go_duration(s)?;
+        let d = parse_duration(s)?;
         if d.is_zero() {
             return Err(CowError::Config("tproxy.sniffTimeout must be > 0".into()));
         }
@@ -652,7 +661,7 @@ pub fn parse_json_config_str(content: &str, cfg: &mut Config, cmd_has_listen: bo
         }
     }
     if let Some(ref s) = jc.auth.timeout {
-        cfg.auth_timeout = parse_go_duration(s)?;
+        cfg.auth_timeout = parse_duration(s)?;
     }
 
     if let Some(ref s) = jc.web.listen {
@@ -675,7 +684,7 @@ pub fn parse_json_config_str(content: &str, cfg: &mut Config, cmd_has_listen: bo
         }
     }
     if let Some(ref s) = jc.web.session_ttl {
-        let d = parse_go_duration(s)?;
+        let d = parse_duration(s)?;
         if d.is_zero() {
             return Err(CowError::Config("web.sessionTtl must be > 0".into()));
         }
@@ -771,6 +780,24 @@ fn parse_dns_server_list(list: &[JsonDnsServer], group: &str) -> Result<Vec<DnsS
 
 fn parse_json_dns(jdns: &JsonDns, dns: &mut DnsConfig) -> Result<()> {
     dns.enabled = jdns.enabled;
+    if let Some(clients) = &jdns.allowed_clients {
+        let mut nets = Vec::new();
+        for client in clients {
+            let mut net = crate::auth::NetAddr::parse(client)
+                .map_err(|e| CowError::Config(format!("dns.allowedClients: {e}")))?;
+            if let std::net::IpAddr::V6(ip) = net.network {
+                if let Some(v4) = ip.to_ipv4_mapped() {
+                    net.network = v4.into();
+                    net.prefix_len -= 96;
+                }
+            }
+            nets.push(net);
+        }
+        dns.allowed_clients = Some(nets);
+    }
+    if let Some(limit) = jdns.max_queries_per_second {
+        dns.max_queries_per_second = limit;
+    }
     if let Some(ref l) = jdns.listen {
         let t = l.trim();
         if !t.is_empty() {
@@ -837,7 +864,7 @@ fn parse_json_dns(jdns: &JsonDns, dns: &mut DnsConfig) -> Result<()> {
     }
 
     if let Some(ref to) = jdns.timeout {
-        let d = parse_go_duration(to)?;
+        let d = parse_duration(to)?;
         if d.is_zero() {
             return Err(CowError::Config("dns.timeout must be > 0".into()));
         }
@@ -868,13 +895,13 @@ fn parse_json_dns(jdns: &JsonDns, dns: &mut DnsConfig) -> Result<()> {
             dns.cache.capacity = cap;
         }
         if let Some(ref min_s) = jc.min_ttl {
-            dns.cache.min_ttl = parse_go_duration(min_s)?;
+            dns.cache.min_ttl = parse_duration(min_s)?;
         }
         if let Some(ref max_s) = jc.max_ttl {
-            dns.cache.max_ttl = parse_go_duration(max_s)?;
+            dns.cache.max_ttl = parse_duration(max_s)?;
         }
         if let Some(ref neg_s) = jc.negative_ttl {
-            dns.cache.negative_ttl = parse_go_duration(neg_s)?;
+            dns.cache.negative_ttl = parse_duration(neg_s)?;
         }
         if let Some(ss) = jc.serve_stale {
             dns.cache.serve_stale = ss;
@@ -996,9 +1023,9 @@ pub fn config_to_json_string(cfg: &Config) -> Result<String> {
     let routing = JsonRouting {
         quic_policy: Some(cfg.quic_policy),
         always_proxy: Some(cfg.always_proxy),
-        race_delay: Some(format_go_duration(cfg.race_delay)),
-        dial_timeout: Some(format_go_duration(cfg.dial_timeout)),
-        read_timeout: Some(format_go_duration(cfg.read_timeout)),
+        race_delay: Some(format_duration(cfg.race_delay)),
+        dial_timeout: Some(format_duration(cfg.dial_timeout)),
+        read_timeout: Some(format_duration(cfg.read_timeout)),
         detect_ssl_err: Some(cfg.detect_ssl_err),
         http_error_code: if cfg.http_error_code != 0 {
             Some(cfg.http_error_code)
@@ -1009,7 +1036,7 @@ pub fn config_to_json_string(cfg: &Config) -> Result<String> {
         estimate_target: Some(cfg.estimate_target.clone()),
         tunnel_allowed_ports,
         udp_allowed_ports,
-        rule_update_interval: Some(format_go_duration(cfg.rule_update_interval)),
+        rule_update_interval: Some(format_duration(cfg.rule_update_interval)),
         rule_cache_dir: if cfg.rule_cache_dir != defaults.rule_cache_dir {
             Some(cfg.rule_cache_dir.clone())
         } else {
@@ -1022,7 +1049,7 @@ pub fn config_to_json_string(cfg: &Config) -> Result<String> {
         mark: Some(IntOrHex::Int(cfg.tproxy_mark)),
         quic_policy: None,
         sniff: Some(cfg.tproxy_sniff),
-        sniff_timeout: Some(format_go_duration(cfg.tproxy_sniff_timeout)),
+        sniff_timeout: Some(format_duration(cfg.tproxy_sniff_timeout)),
     };
 
     let allowed_clients = cfg
@@ -1043,7 +1070,7 @@ pub fn config_to_json_string(cfg: &Config) -> Result<String> {
         } else {
             Some(cfg.user_passwd_file.clone())
         },
-        timeout: Some(format_go_duration(cfg.auth_timeout)),
+        timeout: Some(format_duration(cfg.auth_timeout)),
     };
 
     let web = JsonWeb {
@@ -1097,7 +1124,7 @@ pub fn config_to_json_string(cfg: &Config) -> Result<String> {
         },
     };
 
-    let dns = if cfg.dns.enabled || cfg.dns.servers.total_count() > 0 {
+    let dns = if cfg.dns != DnsConfig::default() {
         let to_json_srv = |list: &[DnsServerConfig]| -> Vec<JsonDnsServer> {
             list.iter()
                 .map(|s| JsonDnsServer {
@@ -1120,15 +1147,19 @@ pub fn config_to_json_string(cfg: &Config) -> Result<String> {
             Some(JsonDnsCache {
                 enabled: Some(cfg.dns.cache.enabled),
                 capacity: Some(cfg.dns.cache.capacity),
-                min_ttl: Some(format_go_duration(cfg.dns.cache.min_ttl)),
-                max_ttl: Some(format_go_duration(cfg.dns.cache.max_ttl)),
-                negative_ttl: Some(format_go_duration(cfg.dns.cache.negative_ttl)),
+                min_ttl: Some(format_duration(cfg.dns.cache.min_ttl)),
+                max_ttl: Some(format_duration(cfg.dns.cache.max_ttl)),
+                negative_ttl: Some(format_duration(cfg.dns.cache.negative_ttl)),
                 serve_stale: Some(cfg.dns.cache.serve_stale),
             })
         } else {
             None
         };
         Some(JsonDns {
+            allowed_clients: cfg.dns.allowed_clients.as_ref().map(|nets| {
+                nets.iter().map(|n| format!("{}/{}", n.network, n.prefix_len)).collect()
+            }),
+            max_queries_per_second: Some(cfg.dns.max_queries_per_second),
             enabled: cfg.dns.enabled,
             listen: Some(cfg.dns.listen.clone()),
             port: Some(cfg.dns.port),
@@ -1143,7 +1174,7 @@ pub fn config_to_json_string(cfg: &Config) -> Result<String> {
             } else {
                 Some(cfg.dns.bootstrap.clone())
             },
-            timeout: Some(format_go_duration(cfg.dns.timeout)),
+            timeout: Some(format_duration(cfg.dns.timeout)),
             block_response: Some(cfg.dns.block_response.as_str().to_string()),
             strategy: if cfg.dns.strategy == DnsStrategy::Default {
                 None
@@ -1157,6 +1188,7 @@ pub fn config_to_json_string(cfg: &Config) -> Result<String> {
     };
 
     let jc = JsonConfig {
+        limits: cfg.limits,
         inbounds,
         outbounds,
         routing,
@@ -1178,7 +1210,7 @@ fn format_session_ttl(d: std::time::Duration) -> String {
     if secs >= 86_400 && secs.is_multiple_of(86_400) && d.subsec_nanos() == 0 {
         return format!("{}d", secs / 86_400);
     }
-    format_go_duration(d)
+    format_duration(d)
 }
 
 #[cfg(test)]
@@ -1284,7 +1316,7 @@ mod tests {
 
         // Unknown fields (including legacy storage.blockedFile) must be rejected
         let mut dummy = Config::default();
-        assert_eq!(dummy.quic_policy, crate::config::QuicPolicy::BlockProxy);
+        assert_eq!(dummy.quic_policy, crate::config::QuicPolicy::Allow);
         assert!(parse_json_config_str(r#"{"tproxy":{"quicPolicy":"bad"}}"#, &mut dummy, false).is_err());
         assert!(parse_json_config_str(r#"{"unknownSection": {}}"#, &mut dummy, false).is_err());
         assert!(parse_json_config_str(r#"{"storage": {"blockedFile": "blocked"}}"#, &mut dummy, false).is_err());
@@ -1428,7 +1460,14 @@ mod tests {
     #[test]
     fn quic_policy_global_and_legacy_config() {
         use crate::config::QuicPolicy;
+        let mut defaults = Config::default();
+        parse_json_config_str("{}", &mut defaults, false).unwrap();
+        assert_eq!(defaults.quic_policy, QuicPolicy::Allow);
         for section in ["routing", "tproxy"] {
+            let mut explicit = Config::default();
+            let proxy = serde_json::json!({(section): {"quicPolicy": "block-proxy"}});
+            parse_json_config_str(&proxy.to_string(), &mut explicit, false).unwrap();
+            assert_eq!(explicit.quic_policy, QuicPolicy::BlockProxy);
             let mut cfg = Config::default();
             let json = serde_json::json!({(section): {"quicPolicy": "block-all"}});
             parse_json_config_str(&json.to_string(), &mut cfg, false).unwrap();

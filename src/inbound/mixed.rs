@@ -6,8 +6,8 @@ use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
-use crate::inbound::http::{handle_http_client, HttpListenerMeta, CLIENT_CONN_TIMEOUT};
-use crate::inbound::socks5::handle_socks_connection;
+use crate::inbound::http::{handle_http_client_admitted, HttpListenerMeta, CLIENT_CONN_TIMEOUT};
+use crate::inbound::socks5::handle_socks_connection_admitted;
 use crate::pac::pac_url_for_addr;
 use crate::state::AppState;
 use crate::upstream::socket::PrefixStream;
@@ -44,10 +44,11 @@ pub async fn serve_mixed_listener(
                 match res {
                     Ok((stream, remote)) => {
                         let local = stream.local_addr().ok();
+                        let Some(permit) = state.admit_tcp(Some(remote)) else { continue; };
                         let st = Arc::clone(&state);
                         let m = Arc::clone(&meta);
                         tokio::spawn(async move {
-                            handle_mixed_connection(st, stream, Some(remote), local, m).await;
+                            handle_mixed_connection_admitted(st, stream, Some(remote), local, m, permit).await;
                         });
                     }
                     Err(e) => {
@@ -63,10 +64,22 @@ pub async fn serve_mixed_listener(
 
 pub async fn handle_mixed_connection(
     state: Arc<AppState>,
+    stream: TcpStream,
+    remote_addr: Option<SocketAddr>,
+    local_addr: Option<SocketAddr>,
+    meta: Arc<HttpListenerMeta>,
+) {
+    let Some(permit) = state.admit_tcp(remote_addr) else { return; };
+    handle_mixed_connection_admitted(state, stream, remote_addr, local_addr, meta, permit).await;
+}
+
+pub(super) async fn handle_mixed_connection_admitted(
+    state: Arc<AppState>,
     mut stream: TcpStream,
     remote_addr: Option<SocketAddr>,
     local_addr: Option<SocketAddr>,
     meta: Arc<HttpListenerMeta>,
+    permit: super::limits::Permit,
 ) {
     let mut first = [0u8; 1];
     let Ok(Ok(_)) =
@@ -76,13 +89,9 @@ pub async fn handle_mixed_connection(
     };
 
     let pstream = PrefixStream::new(stream, first.to_vec());
-    state.health.inc_cli();
-    state.health.inc_task();
     if first[0] == 0x05 {
-        handle_socks_connection(state.clone(), pstream, remote_addr, local_addr).await;
+        handle_socks_connection_admitted(state, pstream, remote_addr, local_addr, permit).await;
     } else {
-        handle_http_client(state.clone(), pstream, remote_addr, local_addr, meta).await;
+        handle_http_client_admitted(state, pstream, remote_addr, local_addr, meta, permit).await;
     }
-    state.health.dec_task();
-    state.health.dec_cli();
 }

@@ -27,7 +27,7 @@ use crate::upstream::socket::listen_outbound_udp;
 use crate::upstream::socks5::SocksUdpAssoc;
 use crate::url::{host_to_domain, join_host_port, Url};
 
-pub const DEFAULT_MAX_TPROXY_UDP_FLOWS: usize = 256;
+const MAX_SHARED_DESTINATIONS: usize = 256;
 pub const DEFAULT_TPROXY_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 pub const DEFAULT_TPROXY_UDP_DNS_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_QUIC_SNIFF_PACKETS: usize = 8;
@@ -86,7 +86,6 @@ pub struct TProxyUdpManager {
     pub state: Arc<AppState>,
     pub listen_addr: String,
     pub reply_writer: Arc<dyn TProxyReplyWriter>,
-    pub max_flows: usize,
     pub idle_timeout: Duration,
     pub dns_timeout: Duration,
 
@@ -106,7 +105,6 @@ impl TProxyUdpManager {
             state,
             listen_addr,
             reply_writer,
-            max_flows: DEFAULT_MAX_TPROXY_UDP_FLOWS,
             idle_timeout: DEFAULT_TPROXY_UDP_IDLE_TIMEOUT,
             dns_timeout: DEFAULT_TPROXY_UDP_DNS_IDLE_TIMEOUT,
             flows: Mutex::new(HashMap::new()),
@@ -209,21 +207,22 @@ impl TProxyUdpManager {
         self.shared_upstreams.lock().len()
     }
 
-    fn get_or_create_shared_upstream(self: &Arc<Self>, proxy_name: &str) -> Option<Arc<TProxySharedUpstream>> {
+    fn attach_shared(
+        self: &Arc<Self>,
+        proxy_name: &str,
+        flow: &Arc<TProxyUdpFlow>,
+    ) -> Option<Arc<TProxySharedUpstream>> {
+        // Reserve the destination under the manager lock so the reaper
+        // cannot retire the pool between lookup and registration.
+        let mut map = self.shared_upstreams.lock();
         if self.closed.load(Ordering::Acquire) {
             return None;
         }
-        let mut map = self.shared_upstreams.lock();
-        if let Some(su) = map.get(proxy_name) {
-            if !su.closed.load(Ordering::Acquire) {
-                su.touch();
-                return Some(Arc::clone(su));
-            }
-        }
-        let su = Arc::new(TProxySharedUpstream::new(Arc::clone(self), proxy_name.to_string()));
-        map.insert(proxy_name.to_string(), Arc::clone(&su));
-        self.state.health.inc_tproxy_shared();
-        Some(su)
+        let su = map.entry(proxy_name.to_owned()).or_insert_with(|| {
+            self.state.health.inc_tproxy_shared();
+            Arc::new(TProxySharedUpstream::new(Arc::clone(self), proxy_name.to_owned()))
+        });
+        su.try_attach_flow(flow).then(|| Arc::clone(su))
     }
 
     fn get_or_create_flow(
@@ -235,59 +234,42 @@ impl TProxyUdpManager {
             client: client_addr,
             orig_dst,
         };
-        let (flow, evicted) = {
-            let mut map = self.flows.lock();
-            if self.closed.load(Ordering::Acquire) {
-                return None;
-            }
-            if let Some(f) = map.get(&key) {
-                f.touch();
-                return Some(Arc::clone(f));
-            }
-            let mut evicted = None;
-            if self.max_flows > 0 && map.len() >= self.max_flows {
-                if let Some(oldest_k) = map
-                    .iter()
-                    .min_by_key(|(_, f)| f.last_activity_ms.load(Ordering::Relaxed))
-                    .map(|(k, _)| *k)
-                {
-                    evicted = map.remove(&oldest_k);
-                }
-            }
-            let mut idle_to = self.idle_timeout;
-            if orig_dst.port() == 53 && self.dns_timeout < idle_to {
-                idle_to = self.dns_timeout;
-            }
-            let f = Arc::new(TProxyUdpFlow {
-                mgr: Arc::clone(self),
-                client_addr,
-                orig_dst,
-                idle_to,
-                sniff_state: Mutex::new(UdpSniffState::default()),
-                direct_udp: tokio::sync::Mutex::new(None),
-                direct_pump_abort: Mutex::new(None),
-                upstream: tokio::sync::Mutex::new(None),
-                upstream_backoff: Mutex::new((Duration::ZERO, None)),
-                named_upstreams: tokio::sync::Mutex::new(HashMap::new()),
-                named_backoffs: Mutex::new(HashMap::new()),
-                next_conn_id: AtomicU64::new(1),
-                attached_shared: Mutex::new(Vec::new()),
-                logged_dst: Mutex::new(HashSet::new()),
-                last_denied_log: Mutex::new(None),
-                last_activity_ms: AtomicI64::new(now_epoch_ms()),
-                closed: AtomicBool::new(false),
-            });
-            map.insert(key, Arc::clone(&f));
-            self.state.health.inc_tproxy_flow();
-            (f, evicted)
-        };
-
-        if let Some(ev) = evicted {
-            tokio::spawn(async move {
-                ev.close().await;
-            });
+        let mut map = self.flows.lock();
+        if self.closed.load(Ordering::Acquire) {
+            self.state.health.inc_udp_drop(UdpDropReason::TproxyClosed);
+            return None;
         }
-        Some(flow)
+        if let Some(f) = map.get(&key) {
+            f.touch();
+            return Some(Arc::clone(f));
+        }
+        let permit = self.state.admit_udp(client_addr.ip(), false)?;
+        let mut idle_to = self.idle_timeout;
+        if orig_dst.port() == 53 && self.dns_timeout < idle_to {
+            idle_to = self.dns_timeout;
+        }
+        let f = Arc::new(TProxyUdpFlow {
+            permit: Mutex::new(Some(permit)),
+            mgr: Arc::clone(self),
+            client_addr,
+            orig_dst,
+            idle_to,
+            sniff_state: Mutex::new(UdpSniffState::default()),
+            direct_udp: tokio::sync::Mutex::new(None),
+            direct_pump_abort: Mutex::new(None),
+            upstream: tokio::sync::Mutex::new(None),
+            upstream_backoff: Mutex::new((Duration::ZERO, None)),
+            named_upstreams: tokio::sync::Mutex::new(HashMap::new()),
+            named_backoffs: Mutex::new(HashMap::new()),
+            next_conn_id: AtomicU64::new(1),
+            bindings: Mutex::new(HashMap::new()),
+            logged_dst: Mutex::new(HashSet::new()),
+            last_denied_log: Mutex::new(None),
+            last_activity_ms: AtomicI64::new(now_epoch_ms()),
+            closed: AtomicBool::new(false),
+        });
+        map.insert(key, Arc::clone(&f));
+        Some(f)
     }
 
     pub async fn handle_packet(
@@ -322,7 +304,6 @@ impl TProxyUdpManager {
         }
 
         let Some(flow) = self.get_or_create_flow(client_addr, orig_dst) else {
-            self.state.health.inc_udp_drop(UdpDropReason::TproxyClosed);
             return;
         };
         flow.handle_packet(payload).await;
@@ -331,6 +312,7 @@ impl TProxyUdpManager {
 
 #[derive(Debug)]
 struct FlowUpstreamConn {
+    health: Arc<crate::observability::health::RuntimeHealth>,
     conn_id: u64,
     udp: Arc<UdpSocket>,
     relay_addr: SocketAddr,
@@ -341,6 +323,7 @@ struct FlowUpstreamConn {
 
 impl Drop for FlowUpstreamConn {
     fn drop(&mut self) {
+        self.health.dec_tproxy_dedicated();
         self.ctrl_abort.abort();
         self.pump_abort.abort();
     }
@@ -358,6 +341,7 @@ struct UdpSniffState {
 }
 
 pub struct TProxyUdpFlow {
+    permit: Mutex<Option<super::limits::Permit>>,
     mgr: Arc<TProxyUdpManager>,
     pub client_addr: SocketAddr,
     pub orig_dst: SocketAddr,
@@ -373,7 +357,8 @@ pub struct TProxyUdpFlow {
     named_backoffs: Mutex<HashMap<String, (Duration, Option<Instant>)>>,
     next_conn_id: AtomicU64,
 
-    attached_shared: Mutex<Vec<Arc<TProxySharedUpstream>>>,
+    // Per route: Some pins the shared pool, None pins a dedicated association.
+    bindings: Mutex<HashMap<String, Option<Arc<TProxySharedUpstream>>>>,
 
     logged_dst: Mutex<HashSet<String>>,
     last_denied_log: Mutex<Option<Instant>>,
@@ -387,15 +372,11 @@ impl TProxyUdpFlow {
             .store(now_epoch_ms(), Ordering::Relaxed);
     }
 
-    fn flow_ptr_id(&self) -> usize {
-        self as *const Self as usize
-    }
-
     pub async fn close(&self) {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.mgr.state.health.dec_tproxy_flow();
+        let _permit = self.permit.lock().take();
         {
             let mut st = self.sniff_state.lock();
             st.done = true;
@@ -413,9 +394,8 @@ impl TProxyUdpFlow {
         self.upstream.lock().await.take();
         self.named_upstreams.lock().await.clear();
 
-        let shared_list: Vec<Arc<TProxySharedUpstream>> =
-            std::mem::take(&mut *self.attached_shared.lock());
-        for su in shared_list {
+        let bindings = std::mem::take(&mut *self.bindings.lock());
+        for su in bindings.into_values().flatten() {
             su.detach_flow(self);
         }
     }
@@ -794,26 +774,33 @@ impl TProxyUdpFlow {
         pkt: &[u8],
         payload_len: usize,
     ) -> Result<String> {
-        if let Some(su) = self.mgr.get_or_create_shared_upstream(proxy_name) {
-            if su.try_attach_flow(self, dst_host) {
-                {
-                    let mut list = self.attached_shared.lock();
-                    if !list.iter().any(|x| Arc::ptr_eq(x, &su)) {
-                        list.push(Arc::clone(&su));
-                    }
+        // A domain may resolve to another flow's IP at the relay. Never
+        // multiplex domain requests with IP requests on the same socket.
+        let shared = {
+            let mut bindings = self.bindings.lock();
+            if self.closed.load(Ordering::Acquire) {
+                return Err(CowError::Message("tproxy udp flow closed".into()));
+            }
+            let literal = dst_host.parse::<IpAddr>().ok() == Some(self.orig_dst.ip());
+            if let Some(binding) = bindings.get(proxy_name) {
+                if !literal && binding.is_some() {
+                    return Err(CowError::Message("shared UDP destination changed".into()));
                 }
-                let srv = su.send(pkt).await?;
-                self.mgr.state.traffic.add(&srv, false, payload_len as i64, 0);
-                return Ok(srv);
+                binding.clone()
+            } else {
+                let binding = if literal {
+                    self.mgr.attach_shared(proxy_name, self)
+                } else {
+                    None
+                };
+                bindings.insert(proxy_name.to_owned(), binding.clone());
+                binding
             }
-            if su.in_cooldown(Instant::now()) {
-                return Err(CowError::Message(
-                    "tproxy shared udp upstream in cooldown".into(),
-                ));
-            }
-        }
-        // Fallback: per-flow dedicated upstream socket
-        let srv = self.send_via_dedicated_upstream(proxy_name, pkt).await?;
+        };
+        let srv = match shared {
+            Some(su) => su.send(pkt).await?,
+            None => self.send_via_dedicated_upstream(proxy_name, pkt).await?,
+        };
         self.mgr.state.traffic.add(&srv, false, payload_len as i64, 0);
         Ok(srv)
     }
@@ -1008,7 +995,23 @@ impl TProxyUdpFlow {
                 if unmap_sockaddr(from) != exp {
                     continue;
                 }
-                if let Ok((_, _, reply_payload)) = parse_socks_udp_packet(&buf[..n]) {
+                if let Ok((host, port, reply_payload)) = parse_socks_udp_packet(&buf[..n]) {
+                    if f_clone.closed.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let matches = {
+                        let st = f_clone.sniff_state.lock();
+                        match host.parse::<IpAddr>() {
+                            Ok(ip) => !st.host.is_empty()
+                                || unmap_sockaddr(SocketAddr::new(ip, port)) == f_clone.orig_dst,
+                            Err(_) => !st.host.is_empty()
+                                && host.trim_end_matches('.').eq_ignore_ascii_case(st.host.trim_end_matches('.')),
+                        }
+                    };
+                    if port != f_clone.orig_dst.port() || !matches {
+                        f_clone.mgr.state.health.inc_udp_drop(UdpDropReason::TproxyUnmatched);
+                        continue;
+                    }
                     f_clone
                         .mgr
                         .state
@@ -1034,7 +1037,9 @@ impl TProxyUdpFlow {
             f_clone.reset_dedicated_upstream(&pname_pump, conn_id).await;
         });
 
+        self.mgr.state.health.inc_tproxy_dedicated();
         Ok(Arc::new(FlowUpstreamConn {
+            health: Arc::clone(&self.mgr.state.health),
             conn_id,
             udp,
             relay_addr,
@@ -1043,12 +1048,6 @@ impl TProxyUdpFlow {
             pump_abort: pump_h.abort_handle(),
         }))
     }
-}
-
-struct SharedUpstreamRouteTable {
-    by_orig_dst: HashMap<SocketAddr, Arc<TProxyUdpFlow>>,
-    by_domain_port: HashMap<String, Arc<TProxyUdpFlow>>,
-    sni_flows_by_port: HashMap<u16, HashMap<usize, Arc<TProxyUdpFlow>>>,
 }
 
 struct SharedUpstreamInner {
@@ -1071,7 +1070,9 @@ pub struct TProxySharedUpstream {
     proxy_name: String,
     conn: tokio::sync::Mutex<Option<Arc<SharedUpstreamInner>>>,
     backoff: Mutex<(Duration, Option<Instant>)>,
-    routes: Mutex<SharedUpstreamRouteTable>,
+    // A retired destination stays reserved until the pool is retired so
+    // delayed replies can never reach a new owner on the same socket.
+    routes: Mutex<HashMap<SocketAddr, Option<Arc<TProxyUdpFlow>>>>,
     last_used_ms: AtomicI64,
     closed: AtomicBool,
 }
@@ -1083,11 +1084,7 @@ impl TProxySharedUpstream {
             proxy_name,
             conn: tokio::sync::Mutex::new(None),
             backoff: Mutex::new((Duration::ZERO, None)),
-            routes: Mutex::new(SharedUpstreamRouteTable {
-                by_orig_dst: HashMap::new(),
-                by_domain_port: HashMap::new(),
-                sni_flows_by_port: HashMap::new(),
-            }),
+            routes: Mutex::new(HashMap::new()),
             last_used_ms: AtomicI64::new(now_epoch_ms()),
             closed: AtomicBool::new(false),
         }
@@ -1098,94 +1095,46 @@ impl TProxySharedUpstream {
     }
 
     fn is_idle_and_unused(&self, now_ms: i64, idle_ms: i64) -> bool {
-        if !self.routes.lock().by_orig_dst.is_empty() {
-            return false;
-        }
-        now_ms.saturating_sub(self.last_used_ms.load(Ordering::Relaxed)) >= idle_ms
+        let routes = self.routes.lock();
+        routes.values().all(Option::is_none)
+            && (routes.len() >= MAX_SHARED_DESTINATIONS
+                || now_ms.saturating_sub(self.last_used_ms.load(Ordering::Relaxed)) >= idle_ms)
     }
 
-    fn try_attach_flow(&self, flow: &Arc<TProxyUdpFlow>, dst_host: &str) -> bool {
-        if self.closed.load(Ordering::Acquire) {
+    fn try_attach_flow(&self, flow: &Arc<TProxyUdpFlow>) -> bool {
+        let mut routes = self.routes.lock();
+        if self.closed.load(Ordering::Acquire)
+            || routes.len() >= MAX_SHARED_DESTINATIONS
+            || routes.contains_key(&flow.orig_dst)
+        {
             return false;
         }
-        let mut rt = self.routes.lock();
-        if self.closed.load(Ordering::Acquire) {
-            return false;
-        }
-        if let Some(existing) = rt.by_orig_dst.get(&flow.orig_dst) {
-            if !Arc::ptr_eq(existing, flow) {
-                return false;
-            }
-        }
-        let orig_ip_str = flow.orig_dst.ip().to_string();
-        let is_sni = !dst_host.is_empty() && dst_host != orig_ip_str;
-        let port = flow.orig_dst.port();
-        if is_sni {
-            if let Some(peers) = rt.sni_flows_by_port.get(&port) {
-                if peers.keys().any(|&id| id != flow.flow_ptr_id()) {
-                    return false;
-                }
-            }
-        }
-        rt.by_orig_dst.insert(flow.orig_dst, Arc::clone(flow));
-        if is_sni {
-            let dom_key = format!(
-                "{}:{}",
-                dst_host.trim_end_matches('.').to_ascii_lowercase(),
-                port
-            );
-            rt.by_domain_port.insert(dom_key, Arc::clone(flow));
-            rt.sni_flows_by_port
-                .entry(port)
-                .or_default()
-                .insert(flow.flow_ptr_id(), Arc::clone(flow));
-        }
+        routes.insert(flow.orig_dst, Some(Arc::clone(flow)));
         self.touch();
         true
     }
 
     fn detach_flow(&self, flow: &TProxyUdpFlow) {
-        let mut rt = self.routes.lock();
-        if rt
-            .by_orig_dst
-            .get(&flow.orig_dst)
-            .is_some_and(|f| f.flow_ptr_id() == flow.flow_ptr_id())
-        {
-            rt.by_orig_dst.remove(&flow.orig_dst);
-        }
-        rt.by_domain_port
-            .retain(|_, f| f.flow_ptr_id() != flow.flow_ptr_id());
-        let port = flow.orig_dst.port();
-        if let Some(peers) = rt.sni_flows_by_port.get_mut(&port) {
-            peers.remove(&flow.flow_ptr_id());
-            if peers.is_empty() {
-                rt.sni_flows_by_port.remove(&port);
+        if let Some(slot) = self.routes.lock().get_mut(&flow.orig_dst) {
+            if slot.as_deref().is_some_and(|owner| std::ptr::eq(owner, flow)) {
+                *slot = None;
             }
         }
     }
 
     fn lookup_flow(&self, reply_host: &str, reply_port: u16) -> Option<Arc<TProxyUdpFlow>> {
-        let rt = self.routes.lock();
-        let clean = reply_host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
-        if let Some(f) = rt.by_domain_port.get(&format!("{clean}:{reply_port}")) {
-            return Some(Arc::clone(f));
+        let ip = reply_host.parse::<IpAddr>().ok()?;
+        let dst = unmap_sockaddr(SocketAddr::new(ip, reply_port));
+        self.routes.lock().get(&dst)?.clone()
+    }
+
+    // A late EOF or write error from a previous association must not
+    // tear down a replacement opened by another sender.
+    async fn reset_if_current(&self, udp: &Arc<UdpSocket>) {
+        let mut conn = self.conn.lock().await;
+        if conn.as_ref().is_some_and(|c| Arc::ptr_eq(&c.udp, udp)) {
+            conn.take();
         }
-        if let Ok(ip) = clean.parse::<IpAddr>() {
-            let sa = unmap_sockaddr(SocketAddr::new(ip, reply_port));
-            if let Some(f) = rt.by_orig_dst.get(&sa) {
-                return Some(Arc::clone(f));
-            }
-        }
-        if let Some(peers) = rt.sni_flows_by_port.get(&reply_port) {
-            if peers.len() == 1 {
-                return peers.values().next().cloned();
-            }
-        }
-        None
     }
 
     async fn get_or_init(self: &Arc<Self>) -> Result<Arc<SharedUpstreamInner>> {
@@ -1197,10 +1146,8 @@ impl TProxySharedUpstream {
             return Ok(Arc::clone(c));
         }
         let now = Instant::now();
-        if let (_, Some(ra)) = *self.backoff.lock() {
-            if now < ra {
-                return Err(CowError::Message("tproxy shared udp upstream in cooldown".into()));
-            }
+        if self.in_cooldown(now) {
+            return Err(CowError::Message("tproxy shared udp upstream in cooldown".into()));
         }
         let assoc_res = if self.proxy_name.is_empty() {
             self.mgr
@@ -1243,6 +1190,7 @@ impl TProxySharedUpstream {
         let mut ctrl = assoc.ctrl_conn;
 
         let su1 = Arc::clone(self);
+        let ctrl_udp = Arc::clone(&udp);
         let ctrl_h = tokio::spawn(async move {
             let mut b = [0u8; 64];
             while let Ok(n) = ctrl.read(&mut b).await {
@@ -1250,7 +1198,7 @@ impl TProxySharedUpstream {
                     break;
                 }
             }
-            su1.conn.lock().await.take();
+            su1.reset_if_current(&ctrl_udp).await;
         });
 
         let su2 = Arc::clone(self);
@@ -1295,7 +1243,7 @@ impl TProxySharedUpstream {
                     return Ok(inner.srv_label.clone());
                 }
                 Err(e) => {
-                    self.conn.lock().await.take();
+                    self.reset_if_current(&inner.udp).await;
                     if attempt == 1 || self.closed.load(Ordering::Acquire) {
                         self.note_failure();
                         return Err(CowError::Io(e));
@@ -1323,6 +1271,7 @@ impl TProxySharedUpstream {
                 continue;
             };
             let Some(flow) = self.lookup_flow(&reply_host, reply_port) else {
+                self.mgr.state.health.inc_udp_drop(UdpDropReason::TproxyUnmatched);
                 continue;
             };
             if flow.closed.load(Ordering::Acquire) {
@@ -1349,7 +1298,7 @@ impl TProxySharedUpstream {
                 );
             }
         }
-        self.conn.lock().await.take();
+        self.reset_if_current(&udp).await;
     }
 
     async fn close(&self) {
@@ -1382,8 +1331,8 @@ mod tests {
         assert_eq!(sa6, "[2001:db8::1]:8443".parse::<SocketAddr>().unwrap());
     }
 
-    struct MockReplyWriter {
-        replies: Mutex<Vec<(SocketAddr, SocketAddr, Vec<u8>)>>,
+    pub(super) struct MockReplyWriter {
+        pub(super) replies: Mutex<Vec<(SocketAddr, SocketAddr, Vec<u8>)>>,
     }
 
     impl TProxyReplyWriter for MockReplyWriter {
@@ -1461,7 +1410,7 @@ mod tests {
         });
         let mgr = TProxyUdpManager::new(Arc::clone(&state), "0.0.0.0:7893".into(), rw);
 
-        let su = mgr.get_or_create_shared_upstream("proxy2").unwrap();
+        let su = TProxySharedUpstream::new(Arc::clone(&mgr), "proxy2".into());
         assert!(!su.in_cooldown(Instant::now()));
         su.note_failure();
         assert!(su.in_cooldown(Instant::now()));
@@ -1639,3 +1588,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tproxy_udp_tests.rs"]
+mod association_tests;

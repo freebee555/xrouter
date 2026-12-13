@@ -70,7 +70,7 @@
   .btn-block:hover { background: #f5d0fe; }
   .btn-sm { padding: 3px 8px; font-size: 12px; }
   .grid {
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
     gap: 12px; margin-bottom: 14px;
   }
   .card {
@@ -83,6 +83,11 @@
     display: flex; justify-content: space-between; align-items: center;
   }
   .kv { display: flex; justify-content: space-between; padding: 3px 0; gap: 8px; }
+  .kv > span:last-child { text-align: right; overflow-wrap: anywhere; min-width: 0; }
+  .resource .kv > span:last-child { white-space: nowrap; }
+  .resource .kv { align-items: baseline; }
+  .meter { margin: 3px 0 6px; height: 4px; background: var(--gray-bg); border-radius: 4px; overflow: hidden; }
+  .meter > div { height: 100%; background: var(--teal); }
   .kv span:first-child { color: var(--muted); }
   .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12.5px; }
   .parent-item {
@@ -231,22 +236,51 @@
     </div>
 
     <div class="card">
-      <h2>运行健康与资源</h2>
-      <div class="kv"><span>TCP 连接 / UDP Flow</span><span id="rtConnsVal" class="mono">0 / 0</span></div>
-      <div class="kv"><span>UDP 细项 (SOCKS/TPROXY/共享)</span><span id="rtUdpDetailVal" class="mono">0 / 0 / 0</span></div>
-      <div class="kv"><span>协程数 / 内存 (Alloc / Sys)</span><span id="rtResVal" class="mono">0 · 0 B / 0 B</span></div>
+      <h2>进程资源 <span id="rtSample" class="pill pill-info">采样中</span></h2>
+      <div class="resource">
+        <div class="kv" title="一个逻辑核满载为 100%，多核可超过 100%"><span>进程 CPU</span><span id="rtCpu" class="mono">—</span></div>
+        <div class="kv"><span>常驻内存 RSS</span><span id="rtRss" class="mono">—</span></div>
+        <div class="kv"><span>峰值 RSS</span><span id="rtPeak" class="mono">—</span></div>
+        <div class="kv"><span>文件描述符 / 软上限</span><span id="rtFd" class="mono">—</span></div>
+        <div class="meter" id="fdMeter" hidden><div id="fdBar"></div></div>
+        <div class="kv"><span>系统线程</span><span id="rtThreads" class="mono">—</span></div>
+        <div class="kv"><span>Tokio 工作线程</span><span id="rtWorkers" class="mono">—</span></div>
+        <div class="kv"><span>Tokio 存活任务</span><span id="rtTasks" class="mono">—</span></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>连接与配额</h2>
+      <div class="kv"><span>TCP 连接 / 上限</span><span id="rtConnsVal" class="mono">0 / 0</span></div>
+      <div class="kv"><span>握手中 / 上限</span><span id="rtPending" class="mono">0 / 0</span></div>
+      <div class="kv"><span>UDP 会话 / 上限</span><span id="rtUdpUsage" class="mono">0 / 0</span></div>
+      <div class="kv"><span>SOCKS / TPROXY</span><span id="rtUdpDetailVal" class="mono">0 / 0</span></div>
+      <div class="kv"><span>共享池 / 独立关联</span><span id="rtUdpPoolVal" class="mono">0 / 0</span></div>
+      <div class="kv"><span>TCP 接入异常 / 拒绝</span><span id="rtTcpErrVal" class="mono">0 / 0</span></div>
+      <div id="tcpReasons" style="font-size:12px;line-height:1.6"></div>
+    </div>
+
+    <div class="card">
+      <h2>UDP 策略与异常</h2>
+      <div class="kv"><span>UDP 规则屏蔽（包）</span><span id="rtUdpRule" class="mono">0</span></div>
+      <div class="kv"><span>端口拒绝与防环路</span><span id="rtUdpPolicy" class="mono">0</span></div>
       <div class="kv"><span>QUIC 策略拦截（包）</span><span id="rtQuicBlocked" class="mono">0</span></div>
-      <div class="kv"><span>UDP 丢弃及拒绝 / 回包失败</span><span id="rtUdpErrVal" class="mono">0 / 0</span></div>
+      <div class="kv"><span>UDP 配额拒绝</span><span id="rtUdpLimit" class="mono">0</span></div>
+      <div class="kv"><span>UDP 异常丢包 / 回包失败</span><span id="rtUdpErrVal" class="mono">0 / 0</span></div>
       <div id="udpReasons" style="font-size:12px;line-height:1.6"></div>
-      <div class="kv"><span>Accept 异常 / 限流拒绝</span><span id="rtTcpErrVal" class="mono">0 / 0</span></div>
     </div>
 
     <div class="card" id="dnsCard" style="display:none">
       <h2>内置分流 DNS <button id="clearDnsCacheBtn" class="btn-sm">清空缓存</button></h2>
       <div class="kv"><span>监听地址 / 协议</span><span id="dnsListenVal" class="mono">-</span></div>
       <div class="kv"><span>查询总数 / 缓存命中</span><span id="dnsCacheVal" class="mono">0 · 命中 0% (0 条)</span></div>
+      <div class="kv" title="TCP、DoT 和 DoH 有效响应中由复用连接返回的比例"><span>空闲连接 / 复用率</span><span id="dnsPoolVal" class="mono">—</span></div>
       <div class="kv"><span>直连 / 代理 / 默认组</span><span id="dnsRouteVal" class="mono">0 / 0 / 0</span></div>
       <div class="kv"><span>无效或不支持的 DNS 请求</span><span id="dnsRejectedVal" class="mono">0</span></div>
+      <div class="kv"><span>并发查询 / 上限</span><span id="dnsQueryLimit" class="mono">0 / 0</span></div>
+      <div class="kv"><span>来源拒绝 / 限速 / 并发已满</span><span id="dnsAccessVal" class="mono">0 / 0 / 0</span></div>
+      <div class="kv"><span>无效上游响应</span><span id="dnsInvalidVal" class="mono">0</span></div>
+      <div class="kv"><span>后台刷新跳过 / 失败</span><span id="dnsRefreshVal" class="mono">0 / 0</span></div>
       <div class="kv"><span>屏蔽 / 失败查询</span><span id="dnsErrVal" class="mono">0 / 0</span></div>
     </div>
   </div>
@@ -502,6 +536,33 @@
     return n.toFixed(n >= 100 ? 0 : 1) + ' ' + units[i];
   }
 
+  function renderResources(r) {
+    const age = r.sampleAgeMs;
+    const stale = !Number.isFinite(age) || age > 6000;
+    const sample = $('rtSample');
+    sample.textContent = stale ? '采样延迟' : (age / 1000).toFixed(1) + ' 秒前';
+    sample.className = 'pill ' + (stale ? 'pill-bad' : 'pill-info');
+    const value = n => Number.isFinite(n) ? String(n) : '—';
+    const memory = n => Number.isFinite(n) ? (n / 1048576).toFixed(1) + ' MiB' : '—';
+    $('rtCpu').textContent = Number.isFinite(r.cpuPercent) ? r.cpuPercent.toFixed(1) + '%' : '—';
+    $('rtRss').textContent = memory(r.rssBytes);
+    $('rtPeak').textContent = memory(r.peakRssBytes);
+    $('rtThreads').textContent = value(r.threads);
+    $('rtWorkers').textContent = value(r.tokioWorkers);
+    $('rtTasks').textContent = value(r.tokioTasks);
+    const fd = $('rtFd');
+    fd.textContent = value(r.openFds) + ' / ' + value(r.fdLimit);
+    const ratio = Number.isFinite(r.openFds) && r.fdLimit > 0 ? r.openFds / r.fdLimit : null;
+    const color = ratio >= 0.9 ? 'var(--red)' : ratio >= 0.8 ? 'var(--amber)' : '';
+    fd.style.color = color;
+    $('fdMeter').hidden = ratio === null;
+    if (ratio !== null) {
+      $('fdBar').style.width = Math.min(100, ratio * 100) + '%';
+      $('fdBar').style.backgroundColor = color || 'var(--teal)';
+      $('fdMeter').title = '文件描述符使用率 ' + (ratio * 100).toFixed(1) + '%';
+    }
+  }
+
   function fmtUptime(sec) {
     if (sec < 60) return sec + 's';
     const m = Math.floor(sec / 60), h = Math.floor(m / 60), d = Math.floor(h / 24);
@@ -571,31 +632,43 @@
     $('blockedReqVal').textContent = String(tr.blockedRequests || 0);
 
     const rt = st.runtime || {};
-    $('rtConnsVal').textContent = (rt.activeTcpConns || 0) + ' / ' + (rt.activeUdpFlows || 0);
-    $('rtUdpDetailVal').textContent = (rt.activeSocksUdpSessions || 0) + ' / ' + (rt.activeTproxyUdpFlows || 0) + ' / ' + (rt.activeTproxySharedUpstreams || 0);
-    $('rtResVal').textContent = (rt.goroutines || 0) + ' · ' + fmtBytes(rt.memAllocBytes) + ' / ' + fmtBytes(rt.memSysBytes) + ' (GC ' + (rt.memNumGC || 0) + ')';
+    const limits = st.limits || {};
+    const usage = (active, max) => (active || 0) + ' / ' + (max || '-');
+    $('rtConnsVal').textContent = usage(rt.activeTcpConns, limits.maxTcpConnections);
+    $('rtPending').textContent = usage(rt.pendingHandshakes, limits.maxPendingHandshakes);
+    $('rtUdpUsage').textContent = usage(rt.activeUdpFlows, limits.maxUdpFlows);
+    $('rtUdpLimit').textContent = String(rt.udpLimitRejected || 0);
+    $('rtUdpLimit').style.color = rt.udpLimitRejected > 0 ? 'var(--amber)' : '';
+    $('rtUdpDetailVal').textContent = (rt.activeSocksUdpSessions || 0) + ' / ' + (rt.activeTproxyUdpFlows || 0);
+    $('rtUdpPoolVal').textContent = (rt.activeTproxySharedUpstreams || 0) + ' / ' + (rt.activeTproxyDedicatedUpstreams || 0);
+    $('rtUdpRule').textContent = String(rt.udpRuleBlockedPackets || 0);
+    $('rtUdpPolicy').textContent = String(rt.udpPolicyRejectedPackets || 0);
+    renderResources(rt.resources || {});
     $('rtQuicBlocked').textContent = String(rt.quicBlockedPackets || 0);
     const udpErrEl = $('rtUdpErrVal');
-    const udpDrop = rt.udpDroppedPackets || 0;
+    const udpDrop = rt.udpErrorPackets || 0;
     const udpFail = rt.udpReplyFailures || 0;
     udpErrEl.textContent = udpDrop + ' / ' + udpFail;
     const udpLabels = {
-      tproxyBusy: 'TPROXY 并发已满', tproxyReceive: 'TPROXY 接收或原目标读取失败',
+      tproxyUnmatched: 'TPROXY 回包不匹配', tproxyBusy: 'TPROXY 并发已满', tproxyReceive: 'TPROXY 接收或原目标读取失败',
       tproxyInvalidPort: 'TPROXY 无效端口', tproxySelf: 'TPROXY 防环路',
       tproxyPortDenied: 'TPROXY 端口拒绝', tproxyClosed: 'TPROXY 管理器关闭',
       tproxyRule: 'TPROXY 规则屏蔽', tproxyEncode: 'TPROXY 封装失败',
       tproxyUpstream: 'TPROXY 上游失败', tproxyNoParent: 'TPROXY 无上游',
-      tproxyDirect: 'TPROXY 直连发送失败', socksSessionLimit: 'SOCKS5 会话已满',
+      tproxyDirect: 'TPROXY 直连发送失败', socksSessionLimit: 'SOCKS5 全局 UDP 上限',
+      tproxyFlowLimit: 'TPROXY 全局 UDP 上限', tproxyClientLimit: 'TPROXY 单 IP 上限',
+      socksClientLimit: 'SOCKS5 单 IP 上限',
       socksSource: 'SOCKS5 来源不匹配', socksMalformed: 'SOCKS5 报文无效',
       socksPortDenied: 'SOCKS5 端口拒绝', socksRule: 'SOCKS5 规则屏蔽',
       socksUpstream: 'SOCKS5 上游失败', socksNoParent: 'SOCKS5 无上游',
       socksResolve: 'SOCKS5 解析失败', socksDirect: 'SOCKS5 直连发送失败'
     };
     const reasons = Object.entries(rt.udpDropsByReason || {}).sort((a, b) => b[1] - a[1]);
-    const policyDrops = new Set(['tproxySelf', 'tproxyPortDenied', 'tproxyRule', 'socksPortDenied', 'socksRule']);
-    const errors = reasons.some(([key]) => !policyDrops.has(key)) || udpFail > 0;
-    udpErrEl.style.color = errors ? 'var(--red)' : '';
+    udpErrEl.style.color = udpDrop > 0 || udpFail > 0 ? 'var(--red)' : '';
     $('udpReasons').textContent = reasons.map(([key, n]) => (udpLabels[key] || key) + ' ' + n).join(' · ');
+    const labels = { global: '全局连接', client: '单 IP 连接', handshake: '全局握手', clientHandshake: '单 IP 握手' };
+    $('tcpReasons').textContent = Object.entries(rt.tcpRejections || {})
+      .filter(([, n]) => n > 0).map(([key, n]) => (labels[key] || key) + '上限 ' + n).join(' · ');
     const tcpErrEl = $('rtTcpErrVal');
     const accErr = rt.tcpAcceptErrors || 0;
     const rejErr = rt.tcpRejectedClients || 0;
@@ -614,8 +687,16 @@
       const lookups = cacheHits + cacheMisses;
       const hitPct = lookups > 0 ? Math.round((cacheHits * 100) / lookups) : 0;
       $('dnsCacheVal').textContent = totalQ + ' · 命中 ' + hitPct + '% (' + (dns.cacheEntries || 0) + ' 条)';
+      const reused = dns.reusedStreamResponses || 0;
+      const streams = (dns.freshStreamResponses || 0) + reused;
+      const reuseRate = streams ? (100 * reused / streams).toFixed(1) + '%' : '—';
+      $('dnsPoolVal').textContent = (dns.idleConnections ?? '—') + ' / ' + reuseRate;
       $('dnsRouteVal').textContent = (dns.directQueries || 0) + ' / ' + (dns.proxyQueries || 0) + ' / ' + (dns.defaultQueries || 0);
       $('dnsRejectedVal').textContent = String(dns.rejectedQueries || 0);
+      $('dnsQueryLimit').textContent = usage(dns.activeQueries, limits.maxDnsQueries);
+      $('dnsAccessVal').textContent = [dns.accessDenied, dns.rateLimited, dns.overloaded].map(n => n || 0).join(' / ');
+      $('dnsInvalidVal').textContent = String(dns.invalidResponses || 0);
+      $('dnsRefreshVal').textContent = (dns.refreshSkipped || 0) + ' / ' + (dns.refreshFailed || 0);
       const dnsErrEl = $('dnsErrVal');
       const blockedQ = dns.blockedQueries || 0;
       const failedQ = dns.failedQueries || 0;
@@ -796,7 +877,7 @@
         const sp = document.createElement('span');
         if (rs.lastError) {
           sp.className = 'pill pill-bad';
-          sp.textContent = rs.loaded ? '更新失败 (用缓存)' : '加载失败';
+          sp.textContent = rs.loaded ? '更新失败，沿用旧规则' : '加载失败';
           sp.title = rs.lastError;
         } else if (rs.loaded) {
           sp.className = 'pill pill-ok';
@@ -1056,8 +1137,9 @@
     const btn = $('updateRuleSetsBtn');
     btn.disabled = true;
     try {
-      await apiPost('/api/rulesets/update');
-      showToast('规则集更新检查完成');
+      const result = await apiPost('/api/rulesets/update');
+      if (result.failed) showToast(result.failed + ' 个规则集更新失败，详情见规则集状态', true);
+      else showToast('规则集更新检查完成');
       await refreshAll();
     } catch (e) {
       showToast('更新失败: ' + e.message, true);

@@ -2,7 +2,7 @@
 
 xRouter is an intelligent HTTP / SOCKS5 / Mixed / TPROXY routing proxy server built in Rust. It automatically detects unreachable or disrupted direct connections and dynamically routes only affected traffic through upstream proxies, paired with custom rulesets and an embedded Web diagnostics dashboard.
 
-Current version: V1.3 (`1.3.4`)
+Current version: V1.3 (`1.3.10`)
 
 ## Features
 
@@ -29,8 +29,6 @@ xRouter grew out of a modernized fork of [cyfdecyf/cow](https://github.com/cyfde
 | **Focused parent transports** | SOCKS5 & HTTP CONNECT upstreams, named rule nodes, and connection pooling |
 | **Rulesets & packet sniffing** | sing-box JSON/SRS parsing, TLS/HTTP/QUIC Initial SNI sniffing, TLS anomaly detection |
 | **Diagnostics CLI** | Built-in `xrouter check` offline validator and `xrouter doctor` system probe |
-
-The historical Go source archive is kept in [`legacy-go/`](legacy-go/) for reference.
 
 ## Quickstart
 
@@ -61,7 +59,7 @@ On Unix, xRouter looks for `~/.xrouter/config.json` first and falls back to `~/.
     }
   },
   "routing": {
-    "quicPolicy": "block-proxy",
+    "quicPolicy": "allow",
     "alwaysProxy": false,
     "raceDelay": "500ms",
     "dialTimeout": "5s",
@@ -108,7 +106,7 @@ xrouter migrate [-c ...] [-out ...] [-force] # convert legacy rc into modular co
 | `listen` | Local listen address | `listen = mixed://127.0.0.1:7777`, `tproxy://0.0.0.0:7893`, `http://...`, or `socks5://...` |
 | `tproxyMark` | Linux TPROXY outbound socket `SO_MARK` value | `tproxyMark = 255` |
 | `tproxySniff` | Sniff TLS SNI / HTTP Host / QUIC Initial SNI on TPROXY connections | `tproxySniff = true` |
-| `routing.quicPolicy` / `quicPolicy` | UDP inbound QUIC policy (default `block-proxy`) | `allow` / `block-proxy` / `block-all` |
+| `routing.quicPolicy` / `quicPolicy` | UDP inbound QUIC policy (default `allow`) | `allow` / `block-proxy` / `block-all` |
 | `tproxySniffTimeout` | TPROXY initial packet sniff timeout | `tproxySniffTimeout = 150ms` |
 | `proxy` | SOCKS5 / HTTP CONNECT parent proxy | `proxy = socks5://127.0.0.1:1080` or `proxy = http://user:pass@host:port` |
 | `socksParent` | Legacy alias for SOCKS5 parent proxy | `socksParent = 127.0.0.1:1080` |
@@ -146,9 +144,58 @@ The Web UI is embedded directly into the single `xrouter` binary with zero exter
    ```
    This installs `/usr/local/bin/xrouter`, initializes `/etc/xrouter/rc` with a generated `webAuth` password, and enables `xrouter.service` (`systemctl reload xrouter` reloads rules via `SIGHUP` without dropping connections).
 
-### UDP inbound QUIC policy in 1.3.3
+### TPROXY UDP associations and counters
 
-Existing configurations default to `block-proxy`. This drops recognized QUIC on forced, named and learned proxy routes, including proxy routes with direct fallback. Direct routes remain eligible for QUIC. Use `allow` for the previous behavior or `block-all` to drop recognized QUIC on direct routes too. Explicit block rules take precedence. Restart after changing the setting.
+Starting with 1.3.6, each flow stays on a shared or dedicated SOCKS5 UDP association for each proxy route. Sniffed domain names use dedicated associations. IP destinations may share an association with exact IP and port matching. Retired destinations remain reserved on that pool so delayed replies cannot reach a new client. New flows use dedicated associations for conflicts or when the pool reaches 256 destinations. After control connection loss, subsequent traffic triggers reconnection. Dedicated associations may increase TCP control connection and UDP socket usage.
+
+The dashboard separates rule blocks, port and loop prevention, QUIC policy drops, UDP errors and reply failures. For compatibility, `runtime.udpDroppedPackets` remains the sum of `udpRuleBlockedPackets`, `udpPolicyRejectedPackets`, `udpLimitRejected` and `udpErrorPackets`. It excludes QUIC policy drops and reply send failures. Unmatched TPROXY replies count as errors under `udpDropsByReason.tproxyUnmatched`.
+
+### Rule updates and recovery in 1.3.10
+
+Existing configurations work without changes. Remote updates require a complete HTTP 200 response and reject HTTPS redirects to HTTP. Downloads are limited to 32 MiB and decompressed SRS data to 64 MiB. Empty rule sets, sets without usable conditions and corrupt SRS streams are rejected. To disable a set, remove it from the configuration and restart.
+
+A timeout during preparation discards the pending batch. Publication is independent per set. Failed updates retain the previous rules while other sets can succeed. When caching is enabled, new content must reach disk before activation. Without a usable initial file, the set remains unloaded. Identical remote content reuses compiled rules and preserves the DNS cache. The manual update endpoint `/api/rulesets/update` reports the failure count in `failed` and details in `ruleSets[].lastError`.
+
+If the primary file is missing or invalid, remote caches, site statistics and fault summaries can recover from a validated sibling `.bak` file. Recovery does not overwrite manually maintained local rules. Writes use same-directory temporary files and atomic replacement per file. Unix files are created with mode `0600` and existing destinations must be regular files. Allow disk space for backups and temporary files. Failed fault writes are retried on the next flush.
+
+### Process monitoring in 1.3.9
+
+With the dashboard enabled, all viewers share one process sample every two seconds. External monitors should read `runtime.resources` from `/api/status`. The legacy coroutine, heap and GC fields have been removed. No configuration changes are required.
+
+- `cpuPercent` uses 100% per fully occupied logical CPU and can exceed 100%. The first CPU reading and unavailable values return `null` and display as “—”. The dashboard flags a delay when `sampleAgeMs` exceeds 6000.
+- On Linux and macOS, `rssBytes` and `peakRssBytes` report current and peak resident memory, displayed in MiB. Linux reads memory and OS thread counts from `/proc/self/status`.
+- The dashboard compares `openFds` with the soft limit `fdLimit` and highlights usage in amber at 80% and red at 90%.
+- `threads` counts OS threads. Each status request reads `tokioWorkers` and `tokioTasks` from Tokio for the worker count and live task count.
+
+The DNS panel shows `dns.idleConnections`. The reuse rate divides `reusedStreamResponses` by the sum of that counter and `freshStreamResponses`. Only validated TCP, DoT and DoH replies count.
+
+### Concurrency limits in 1.3.8
+
+The optional top-level `limits` object sits alongside `routing` and `dns`. These are the defaults. Each field accepts integers from 1 to 65535. Legacy rc files accept the same individual names, for example `maxTcpConnections = 4096`. Restart after editing.
+
+```json
+{
+  "limits": {
+    "maxTcpConnections": 4096,
+    "maxTcpConnectionsPerClient": 512,
+    "maxPendingHandshakes": 256,
+    "maxPendingHandshakesPerClient": 64,
+    "maxUdpFlows": 512,
+    "maxUdpFlowsPerClient": 256,
+    "maxDnsQueries": 512
+  }
+}
+```
+
+- HTTP, Mixed, SOCKS5 and TPROXY share TCP and pending handshake quotas. Handshakes include waiting for the Mixed first byte, initial HTTP headers, SOCKS5 negotiation and address parsing, and TPROXY sniffing. After the handshake only the TCP slot remains. Excess new connections are closed.
+- Each TPROXY UDP flow and each SOCKS5/Mixed UDP association occupies one UDP slot. The control connection also occupies a TCP slot. New flows are rejected at capacity. Existing flows remain active until closed or expired.
+- Both global and per-IP limits apply. IPv4 and IPv4-mapped IPv6 sources share quotas. Clients behind NAT or a forwarding proxy may share one visible IP.
+- `maxDnsQueries` caps concurrent foreground queries across UDP and TCP. The per-IP rate limit remains `dns.maxQueriesPerSecond`. Separate caps of 256 DNS TCP connections and 16 background refreshes still apply. Web management and upstream connections do not count against proxy ingress limits.
+- The dashboard shows usage, global limits and rejection reasons. `runtime.udpLimitRejected` counts rejected packets for new TPROXY flows and rejected SOCKS5 association attempts. Resetting counters preserves active reservations.
+
+### UDP inbound QUIC policy
+
+Starting with 1.3.5, the default is `allow` on both direct and proxy routes. Explicit settings remain in effect. `block-proxy` drops recognized QUIC on forced, named and learned proxy routes, including routes with direct fallback. `block-all` also drops recognized QUIC on direct routes. Explicit block rules take precedence. Restart after changing the setting.
 
 Detection uses QUIC v1/v2 Initial packets with CRYPTO data, regardless of port. With sniffing disabled, routing uses the original IP. Flows without a recognizable Initial may pass. Drops are silent and counted in `runtime.quicBlockedPackets`. Clients may take time to retry over TCP or fail without fallback. SOCKS5 and Mixed UDP ASSOCIATE use the requested domain or IP and drop only recognized QUIC Initial packets. HTTP CONNECT uses TCP only. Built-in DNS is unaffected. Legacy `tproxy.quicPolicy` and rc `tproxyQuicPolicy` apply to all these UDP inbounds.
 
@@ -236,6 +283,23 @@ xRouter evolved from [cow](https://github.com/cyfdecyf/cow) created by [@cyfdecy
 The built-in DNS service validates UDP and TCP requests before routing. It supports standard single-question IN queries with an optional EDNS(0) OPT record. Malformed, URL-shaped or unsupported requests are silently dropped over UDP or disconnected over TCP and counted separately in `dns.rejectedQueries`. Valid .lan and DNS-SD queries still follow routing rules.
 
 For direct and default routes, names ending in `.lan` (including service discovery and search suffix queries) use only direct resolvers configured by local or private IP in the selected group. To resolve names such as `printer.lan`, configure your LAN resolver in `servers.direct`. Without an eligible resolver, xRouter immediately returns NOERROR with an empty answer. Explicit proxy and block routes are unchanged.
+
+### DNS access and cache protection in 1.3.7
+
+The DNS listener defaults to loopback, private IPv4, IPv6 ULA and link-local clients. `dns.allowedClients` accepts IP addresses and CIDRs independently of proxy authentication. An explicit list replaces the defaults and an empty list denies everyone. Include the actual IPv6 prefix or VPN subnet when needed. A forwarder counts as a single source. Merge the following example into the existing DNS object and restart.
+
+```json
+{
+  "allowedClients": ["127.0.0.1", "::1", "192.168.1.0/24"],
+  "maxQueriesPerSecond": 300
+}
+```
+
+UDP and TCP share the default limit of 300 queries per source IP per second. Each fixed one-second window tracks up to 4096 addresses and rejects new sources when full. Set the limit to 0 to disable rate limiting while keeping the allowlist. Rejections drop UDP datagrams or close TCP sessions. The dashboard reports access denials, rate limits, overload, invalid replies and background refreshes.
+
+Upstream validation checks transaction IDs, flags, question names, types, classes and record boundaries. Truncated UDP answers trigger TCP retry on the same route. SOCKS5 checks the relay and the encapsulated endpoint. For named resolvers the relay can return a resolved IP without a local DNS lookup. DNSSEC signature verification is outside these checks.
+
+Queries with EDNS options bypass shared caching and request coalescing. Zero-TTL answers and messages above 16 KiB bypass cache storage. With `serveStale`, at most 16 background refreshes run concurrently and each entry starts at most one every five seconds. Cache invalidation prevents earlier lookups from repopulating it.
 
 ### DNS connection reuse
 

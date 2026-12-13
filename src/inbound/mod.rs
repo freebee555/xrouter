@@ -1,5 +1,6 @@
 pub mod http;
 pub mod http_proto;
+pub(crate) mod limits;
 pub mod mixed;
 pub mod relay;
 pub mod socks5;

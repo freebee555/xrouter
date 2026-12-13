@@ -1,3 +1,4 @@
+mod access;
 pub mod cache;
 pub mod pool;
 pub mod router;
@@ -26,12 +27,17 @@ use crate::dns::wire::{
 };
 use crate::state::AppState;
 
-const MAX_INFLIGHT_DNS_UDP: usize = 512;
 const MAX_ACTIVE_DNS_TCP: usize = 256;
 const DNS_TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Default)]
 pub struct DnsStats {
+    pub access_denied: AtomicI64,
+    pub rate_limited: AtomicI64,
+    pub invalid_responses: AtomicI64,
+    pub refresh_skipped: AtomicI64,
+    pub refresh_failed: AtomicI64,
+    pub overloaded: AtomicI64,
     pub rejected_queries: AtomicI64,
     pub total_queries: AtomicI64,
     pub cache_hits: AtomicI64,
@@ -42,6 +48,8 @@ pub struct DnsStats {
     pub default_queries: AtomicI64,
     pub blocked_queries: AtomicI64,
     pub failed_queries: AtomicI64,
+    pub fresh_stream_responses: AtomicI64,
+    pub reused_stream_responses: AtomicI64,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -50,6 +58,16 @@ pub struct DnsStatsSnapshot {
     pub enabled: bool,
     pub listen: String,
     pub protocols: Vec<String>,
+    pub access_denied: i64,
+    pub rate_limited: i64,
+    pub invalid_responses: i64,
+    pub refresh_skipped: i64,
+    pub refresh_failed: i64,
+    pub overloaded: i64,
+    pub active_queries: usize,
+    pub idle_connections: usize,
+    pub fresh_stream_responses: i64,
+    pub reused_stream_responses: i64,
     pub rejected_queries: i64,
     pub total_queries: i64,
     pub cache_hits: i64,
@@ -64,6 +82,10 @@ pub struct DnsStatsSnapshot {
 }
 
 pub struct DnsService {
+    query_limit: usize,
+    query_slots: Arc<Semaphore>,
+    rate: access::RateLimit,
+    refresh_slots: Arc<Semaphore>,
     pub cache: Arc<DnsCache>,
     pub inflight: Arc<Singleflight>,
     pub stats: Arc<DnsStats>,
@@ -73,7 +95,15 @@ pub struct DnsService {
 
 impl DnsService {
     pub fn new(cfg: &DnsConfig) -> Self {
+        Self::with_limit(cfg, crate::config::Limits::default().max_dns_queries)
+    }
+
+    pub(crate) fn with_limit(cfg: &DnsConfig, limit: u16) -> Self {
         Self {
+            query_limit: limit.into(),
+            query_slots: Arc::new(Semaphore::new(limit.into())),
+            rate: access::RateLimit::default(),
+            refresh_slots: Arc::new(Semaphore::new(16)),
             cache: Arc::new(DnsCache::new(cfg.cache.clone())),
             inflight: Arc::new(Singleflight::new()),
             stats: Arc::new(DnsStats::default()),
@@ -107,6 +137,16 @@ impl DnsService {
                 String::new()
             },
             protocols,
+            access_denied: self.stats.access_denied.load(Ordering::Relaxed),
+            rate_limited: self.stats.rate_limited.load(Ordering::Relaxed),
+            invalid_responses: self.stats.invalid_responses.load(Ordering::Relaxed),
+            refresh_skipped: self.stats.refresh_skipped.load(Ordering::Relaxed),
+            refresh_failed: self.stats.refresh_failed.load(Ordering::Relaxed),
+            idle_connections: self.connections.idle_count(),
+            fresh_stream_responses: self.stats.fresh_stream_responses.load(Ordering::Relaxed),
+            reused_stream_responses: self.stats.reused_stream_responses.load(Ordering::Relaxed),
+            active_queries: self.query_limit - self.query_slots.available_permits(),
+            overloaded: self.stats.overloaded.load(Ordering::Relaxed),
             rejected_queries: self.stats.rejected_queries.load(Ordering::Relaxed),
             total_queries: self.stats.total_queries.load(Ordering::Relaxed),
             cache_hits: self.stats.cache_hits.load(Ordering::Relaxed),
@@ -148,6 +188,22 @@ impl DnsService {
         self.handle_valid_query(state, raw_query, is_tcp, q).await
     }
 
+    fn allow_peer(&self, cfg: &DnsConfig, peer: SocketAddr) -> bool {
+        let allowed = access::allowed(cfg, peer.ip());
+        if !allowed {
+            self.stats.access_denied.fetch_add(1, Ordering::Relaxed);
+        }
+        allowed
+    }
+
+    fn admit_query(&self, cfg: &DnsConfig, peer: SocketAddr) -> bool {
+        let allowed = self.rate.admit(peer.ip(), cfg.max_queries_per_second, Instant::now());
+        if !allowed {
+            self.stats.rate_limited.fetch_add(1, Ordering::Relaxed);
+        }
+        allowed
+    }
+
     fn validate_query(&self, raw: &[u8]) -> Option<DnsQuestion> {
         match parse_dns_question(raw) {
             Ok(q) => Some(q),
@@ -179,15 +235,24 @@ impl DnsService {
             return Some(resp);
         }
 
+        // EDNS options may carry client-specific data (ECS, cookies). Do
+        // not share those answers or coalesce them across clients.
+        let options = &raw_query[q.question_end..];
+        let unshared = options.len() > 11;
+        let route_key = if options.is_empty() && raw_query[2..4] == [1, 0] {
+            plan.route_cache_key.clone()
+        } else {
+            format!("{}|{:02x?}|{:02x?}", plan.route_cache_key, &raw_query[2..4], &options[..options.len().min(11)])
+        };
         let cache_key = DnsCacheKey {
             qname: q.qname.clone(),
             qtype: q.qtype,
             qclass: q.qclass,
-            route_key: plan.route_cache_key.clone(),
+            route_key,
         };
 
         let now = Instant::now();
-        match self.cache.get(&cache_key, now) {
+        match if unshared { CacheLookup::Miss } else { self.cache.get(&cache_key, now) } {
             CacheLookup::Fresh { wire, elapsed_secs } => {
                 self.stats.cache_hits.fetch_add(1, Ordering::Relaxed);
                 let mut resp = rewrite_response_id_and_ttl(&wire, q.id, elapsed_secs, None);
@@ -204,7 +269,7 @@ impl DnsService {
                     cache_key,
                     plan,
                     q.clone(),
-                    raw_query.to_vec(),
+                    raw_query,
                 );
                 let mut resp = rewrite_response_id_and_ttl(&wire, q.id, 0, Some(5));
                 if !is_tcp {
@@ -216,9 +281,20 @@ impl DnsService {
         }
 
         self.stats.cache_misses.fetch_add(1, Ordering::Relaxed);
-        let res = self
-            .resolve_with_singleflight(state, &cache_key, &plan, &q, raw_query)
-            .await;
+        let res = if unshared {
+            query_upstream_group(state, &self.tls, &plan, &q, raw_query)
+                .await.map_err(|e| e.to_string())
+        } else {
+            match self.inflight.acquire(&cache_key, plan.cache_generation) {
+                SingleflightRole::Leader(guard) => {
+                    let result = self.resolve_and_cache(state, cache_key, &plan, &q, raw_query).await;
+                    guard.complete(result.clone());
+                    result
+                }
+                SingleflightRole::Follower(mut rx) => rx.recv().await
+                    .unwrap_or_else(|_| Err("DNS lookup cancelled".into())),
+            }
+        };
 
         match res {
             Ok(wire) => {
@@ -235,39 +311,19 @@ impl DnsService {
         }
     }
 
-    async fn resolve_with_singleflight(
+    async fn resolve_and_cache(
         &self,
-        state: &Arc<AppState>,
-        cache_key: &DnsCacheKey,
+        state: &AppState,
+        cache_key: DnsCacheKey,
         plan: &DnsRoutePlan,
         q: &DnsQuestion,
         raw_query: &[u8],
-    ) -> std::result::Result<Vec<u8>, String> {
-        match self.inflight.acquire(cache_key) {
-            SingleflightRole::Leader(guard) => {
-                let res = match query_upstream_group(state, &self.tls, plan, q, raw_query)
-                    .await
-                {
-                    Ok(wire) => {
-                        if let Ok(meta) = extract_response_meta(&wire) {
-                            self.cache.put(cache_key.clone(), wire.clone(), &meta, Instant::now());
-                        }
-                        Ok(wire)
-                    }
-                    Err(e) => Err(e.to_string()),
-                };
-                guard.complete(res.clone());
-                res
-            }
-            SingleflightRole::Follower(mut rx) => match rx.recv().await {
-                Ok(res) => res,
-                Err(_) => {
-                    query_upstream_group(state, &self.tls, plan, q, raw_query)
-                        .await
-                        .map_err(|e| e.to_string())
-                }
-            },
-        }
+    ) -> cache::SharedDnsResult {
+        let wire = query_upstream_group(state, &self.tls, plan, q, raw_query)
+            .await.map_err(|e| e.to_string())?;
+        let meta = extract_response_meta(&wire).map_err(|e| e.to_string())?;
+        self.cache.put_if_current(cache_key, wire.clone(), &meta, Instant::now(), plan.cache_generation);
+        Ok(wire)
     }
 
     fn spawn_background_refresh(
@@ -276,13 +332,28 @@ impl DnsService {
         cache_key: DnsCacheKey,
         plan: DnsRoutePlan,
         q: DnsQuestion,
-        raw_query: Vec<u8>,
+        raw_query: &[u8],
     ) {
+        let Ok(permit) = Arc::clone(&self.refresh_slots).try_acquire_owned() else {
+            self.stats.refresh_skipped.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        if !self.cache.reserve_refresh(&cache_key, Instant::now(), plan.cache_generation) {
+            self.stats.refresh_skipped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let SingleflightRole::Leader(guard) = self.inflight.acquire(&cache_key, plan.cache_generation) else {
+            self.stats.refresh_skipped.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let query = raw_query.to_vec();
         tokio::spawn(async move {
-            let _ = state
-                .dns
-                .resolve_with_singleflight(&state, &cache_key, &plan, &q, &raw_query)
-                .await;
+            let _permit = permit;
+            let result = state.dns.resolve_and_cache(&state, cache_key, &plan, &q, &query).await;
+            if !matches!(&result, Ok(wire) if matches!(wire[3] & 15, 0 | 3)) {
+                state.dns.stats.refresh_failed.fetch_add(1, Ordering::Relaxed);
+            }
+            guard.complete(result);
         });
     }
 }
@@ -322,7 +393,7 @@ fn bind_dns_tcp_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
     TcpListener::from_std(std_tcp)
 }
 
-async fn handle_dns_tcp_conn(state: Arc<AppState>, mut stream: TcpStream) {
+async fn handle_dns_tcp_conn(state: Arc<AppState>, mut stream: TcpStream, peer: SocketAddr) {
     let mut len_buf = [0u8; 2];
     loop {
         let read_len = tokio::time::timeout(DNS_TCP_IDLE_TIMEOUT, stream.read_exact(&mut len_buf)).await;
@@ -330,6 +401,7 @@ async fn handle_dns_tcp_conn(state: Arc<AppState>, mut stream: TcpStream) {
             Ok(Ok(_)) => {}
             _ => break,
         }
+        if !state.dns.admit_query(&state.config.dns, peer) { break; }
         let qlen = u16::from_be_bytes(len_buf) as usize;
         if qlen < 12 {
             state.dns.stats.rejected_queries.fetch_add(1, Ordering::Relaxed);
@@ -343,17 +415,26 @@ async fn handle_dns_tcp_conn(state: Arc<AppState>, mut stream: TcpStream) {
             state.dns.stats.rejected_queries.fetch_add(1, Ordering::Relaxed);
             break;
         }
+        let Ok(permit) = state.dns.query_slots.try_acquire() else {
+            state.dns.stats.overloaded.fetch_add(1, Ordering::Relaxed);
+            break;
+        };
         let Some(resp) = state.dns.handle_query(&state, &qbuf, true).await else {
             break;
         };
+        drop(permit);
         if resp.len() > u16::MAX as usize {
             break;
         }
         let rlen = (resp.len() as u16).to_be_bytes();
-        if stream.write_all(&rlen).await.is_err() || stream.write_all(&resp).await.is_err() {
+        let write = async {
+            stream.write_all(&rlen).await?;
+            stream.write_all(&resp).await?;
+            stream.flush().await
+        };
+        if !matches!(tokio::time::timeout(DNS_TCP_IDLE_TIMEOUT, write).await, Ok(Ok(()))) {
             break;
         }
-        let _ = stream.flush().await;
     }
 }
 
@@ -377,7 +458,7 @@ pub async fn serve_dns_server(state: Arc<AppState>, shutdown: watch::Receiver<bo
                 let st = Arc::clone(&state);
                 let mut sd = shutdown.clone();
                 handles.push(tokio::spawn(async move {
-                    let sem = Arc::new(Semaphore::new(MAX_INFLIGHT_DNS_UDP));
+                    let sem = Arc::clone(&st.dns.query_slots);
                     let mut buf = vec![0u8; u16::MAX as usize];
                     loop {
                         tokio::select! {
@@ -389,6 +470,10 @@ pub async fn serve_dns_server(state: Arc<AppState>, shutdown: watch::Receiver<bo
                             res = udp.recv_from(&mut buf) => {
                                 match res {
                                     Ok((n, peer)) => {
+                                        if !st.dns.allow_peer(&st.config.dns, peer)
+                                            || !st.dns.admit_query(&st.config.dns, peer) {
+                                            continue;
+                                        }
                                         let Some(q) = st.dns.validate_query(&buf[..n]) else {
                                             continue;
                                         };
@@ -402,6 +487,8 @@ pub async fn serve_dns_server(state: Arc<AppState>, shutdown: watch::Receiver<bo
                                                     let _ = udp_q.send_to(&resp, peer).await;
                                                 }
                                             });
+                                        } else {
+                                            st.dns.stats.overloaded.fetch_add(1, Ordering::Relaxed);
                                         }
                                     }
                                     Err(e) => {
@@ -437,13 +524,18 @@ pub async fn serve_dns_server(state: Arc<AppState>, shutdown: watch::Receiver<bo
                             }
                             res = ln.accept() => {
                                 match res {
-                                    Ok((stream, _)) => {
+                                    Ok((stream, peer)) => {
+                                        if !st.dns.allow_peer(&st.config.dns, peer) {
+                                            continue;
+                                        }
                                         if let Ok(permit) = Arc::clone(&sem).try_acquire_owned() {
                                             let st_c = Arc::clone(&st);
                                             tokio::spawn(async move {
                                                 let _permit = permit;
-                                                handle_dns_tcp_conn(st_c, stream).await;
+                                                handle_dns_tcp_conn(st_c, stream, peer).await;
                                             });
+                                        } else {
+                                            st.dns.stats.overloaded.fetch_add(1, Ordering::Relaxed);
                                         }
                                     }
                                     Err(e) => {
@@ -478,3 +570,6 @@ pub async fn serve_dns_server(state: Arc<AppState>, shutdown: watch::Receiver<bo
         let _ = h.await;
     }
 }
+
+#[cfg(test)]
+mod protection_tests;

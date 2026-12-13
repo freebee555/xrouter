@@ -73,6 +73,7 @@ pub struct WebStatusResponse {
     #[serde(rename = "statsSummary")]
     pub stats_summary: StatsSummary,
     pub traffic: TrafficSnapshot,
+    pub limits: crate::config::Limits,
     pub runtime: RuntimeMetricsSnapshot,
     pub faults: Vec<FaultEntry>,
     #[serde(rename = "configFiles")]
@@ -80,7 +81,7 @@ pub struct WebStatusResponse {
     pub dns: crate::dns::DnsStatsSnapshot,
 }
 
-pub fn format_go_duration(d: Duration) -> String {
+pub fn format_duration(d: Duration) -> String {
     if d.is_zero() {
         return "0s".to_string();
     }
@@ -139,9 +140,9 @@ pub fn build_web_status(state: &AppState) -> WebStatusResponse {
         uptime_sec: state.start_time.elapsed().as_secs() as i64,
         listen_addrs,
         always_proxy: state.config.always_proxy,
-        race_delay: format_go_duration(state.config.race_delay),
-        dial_timeout: format_go_duration(state.timeouts.dial_timeout()),
-        read_timeout: format_go_duration(state.timeouts.read_timeout()),
+        race_delay: format_duration(state.config.race_delay),
+        dial_timeout: format_duration(state.timeouts.dial_timeout()),
+        read_timeout: format_duration(state.timeouts.read_timeout()),
         network_bad: state.timeouts.network_bad(),
         estimate_target: state.config.estimate_target.clone(),
         estimate_fail_cnt: state.timeouts.fail_count(),
@@ -154,6 +155,7 @@ pub fn build_web_status(state: &AppState) -> WebStatusResponse {
         rule_sets: state.rules.statuses(),
         stats_summary: state.site_stat.get_stats_summary(),
         traffic: state.traffic.snapshot(),
+        limits: state.config.limits,
         runtime,
         faults,
         config_files,
@@ -536,10 +538,13 @@ async fn handle_reload(State(state): State<Arc<AppState>>) -> Response {
 
 async fn handle_rulesets_update(State(state): State<Arc<AppState>>) -> Response {
     let timeout = crate::ruleset::ruleset_batch_timeout(state.rules.count());
-    let (statuses, started) = match tokio::time::timeout(timeout, state.rules.try_update_all(true)).await
+    let (statuses, started) = match tokio::time::timeout(timeout, state.refresh_remote_rules()).await
     {
         Ok(res) => res,
-        Err(_) => (state.rules.statuses(), false),
+        Err(_) => return json_with_no_store(
+            StatusCode::GATEWAY_TIMEOUT,
+            serde_json::json!({"ok": false, "error": "更新超时，已保留原规则"}),
+        ),
     };
 
     if !started {
@@ -553,11 +558,12 @@ async fn handle_rulesets_update(State(state): State<Arc<AppState>>) -> Response 
             }),
         );
     }
-    state.dns.clear_cache();
+    let failed = statuses.iter().filter(|s| s.remote && !s.last_error.is_empty()).count();
     json_with_no_store(
         StatusCode::OK,
         serde_json::json!({
-            "ok": true,
+            "ok": failed == 0,
+            "failed": failed,
             "ruleSets": statuses,
         }),
     )
@@ -854,12 +860,18 @@ pub async fn serve_web_dashboard(
     };
     tracing::info!("xRouter {} web dashboard listening on http://{addr}", crate::VERSION);
 
+    let health = Arc::clone(&state.health);
     let app = build_web_router(state).into_make_service_with_connect_info::<SocketAddr>();
     let server = axum::serve(ln, app).with_graceful_shutdown(async move {
         let _ = shutdown.changed().await;
     });
-    if let Err(e) = server.await {
-        tracing::error!("web dashboard server error: {e}");
+    tokio::select! {
+        result = std::future::IntoFuture::into_future(server) => {
+            if let Err(e) = result {
+                tracing::error!("web dashboard server error: {e}");
+            }
+        }
+        _ = health.monitor.run() => {}
     }
 }
 

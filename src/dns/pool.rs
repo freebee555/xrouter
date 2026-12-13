@@ -61,6 +61,10 @@ impl DnsConnectionPool {
         });
     }
 
+    pub fn idle_count(&self) -> usize {
+        self.inner.lock().idle.values().map(Vec::len).sum()
+    }
+
     pub fn reap_stale(&self) {
         Self::reap(&mut self.inner.lock());
     }

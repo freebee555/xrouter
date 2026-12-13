@@ -246,8 +246,54 @@ impl ParentProxyConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct Limits {
+    pub max_tcp_connections: u16,
+    pub max_tcp_connections_per_client: u16,
+    pub max_pending_handshakes: u16,
+    pub max_pending_handshakes_per_client: u16,
+    pub max_udp_flows: u16,
+    pub max_udp_flows_per_client: u16,
+    pub max_dns_queries: u16,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_tcp_connections: 4096,
+            max_tcp_connections_per_client: 512,
+            max_pending_handshakes: 256,
+            max_pending_handshakes_per_client: 64,
+            max_udp_flows: 512,
+            max_udp_flows_per_client: 256,
+            max_dns_queries: 512,
+        }
+    }
+}
+
+impl Limits {
+    pub fn validate(&self) -> Result<()> {
+        for (name, value) in [
+            ("maxTcpConnections", self.max_tcp_connections),
+            ("maxTcpConnectionsPerClient", self.max_tcp_connections_per_client),
+            ("maxPendingHandshakes", self.max_pending_handshakes),
+            ("maxPendingHandshakesPerClient", self.max_pending_handshakes_per_client),
+            ("maxUdpFlows", self.max_udp_flows),
+            ("maxUdpFlowsPerClient", self.max_udp_flows_per_client),
+            ("maxDnsQueries", self.max_dns_queries),
+        ] {
+            if value == 0 {
+                return Err(CowError::Config(format!("limits.{name} must be between 1 and 65535")));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
+    pub limits: Limits,
     pub rc_file: String,
     pub dir: String,
     pub log_file: String,
@@ -441,6 +487,8 @@ impl DnsServersConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DnsConfig {
+    pub allowed_clients: Option<Vec<crate::auth::NetAddr>>,
+    pub max_queries_per_second: u32,
     pub enabled: bool,
     pub listen: String,
     pub port: u16,
@@ -458,6 +506,8 @@ impl Default for DnsConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            allowed_clients: None,
+            max_queries_per_second: 300,
             listen: "127.0.0.1".to_string(),
             port: DEFAULT_DNS_PORT,
             enable_udp: true,
@@ -611,6 +661,7 @@ impl Config {
             .collect();
 
         Self {
+            limits: Limits::default(),
             rc_file: rc_file.to_string(),
             dir: dir.clone(),
             log_file: String::new(),
@@ -645,7 +696,7 @@ impl Config {
             web_auth: String::new(),
             web_session_ttl: DEFAULT_WEB_SESSION_TTL,
             tproxy_mark: 0,
-            quic_policy: QuicPolicy::BlockProxy,
+            quic_policy: QuicPolicy::Allow,
             tproxy_sniff: true,
             tproxy_sniff_timeout: DEFAULT_TPROXY_SNIFF_TIMEOUT,
             dns: DnsConfig::default(),
@@ -711,7 +762,7 @@ pub fn parse_rule_action(s: &str) -> Option<RuleAction> {
 }
 
 /// Parses Go-style duration strings (e.g. `"0"`, `"500ms"`, `"1.5s"`, `"2m30s"`, `"24h"`, `"100us"`).
-pub fn parse_go_duration(s: &str) -> Result<Duration> {
+pub fn parse_duration(s: &str) -> Result<Duration> {
     let s = s.trim();
     if s.is_empty() {
         return Err(CowError::Config("empty duration".into()));
@@ -786,7 +837,7 @@ pub fn parse_go_duration(s: &str) -> Result<Duration> {
     Ok(Duration::from_nanos(total_ns as u64))
 }
 
-pub fn format_go_duration(d: Duration) -> String {
+pub fn format_duration(d: Duration) -> String {
     if d.is_zero() {
         return "0s".to_string();
     }

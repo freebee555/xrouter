@@ -12,7 +12,7 @@ use crate::dns::cache::{CacheLookup, DnsCacheKey};
 use crate::dns::router::{select_servers_for_plan, DnsRoutePlan, DnsUpstreamGroup};
 use crate::dns::wire::{
     build_nodata_response, extract_response_meta, response_has_answer_type,
-    strip_edns_client_subnet, DnsQuestion,
+    strip_edns_client_subnet, validate_response, DnsQuestion,
 };
 use crate::error::{CowError, Result};
 use crate::inbound::socks5_udp::{encode_socks_udp_packet, parse_socks_udp_packet, unmap_sockaddr};
@@ -117,7 +117,7 @@ async fn resolve_via_bootstrap(
     for &qtype in bootstrap_qtypes(strategy) {
         let query = build_dns_query(host, qtype);
         let resp = match proto {
-            DnsProto::Udp => query_udp_direct_raw(bs_addr, &query, timeout, tproxy_mark).await,
+            DnsProto::Udp => query_udp_direct_raw(bs_addr, &query, timeout, tproxy_mark, None).await,
             DnsProto::Tcp => {
                 let mut stream = connect_tcp_with_mark(&bs_addr.to_string(), timeout, tproxy_mark)
                     .await
@@ -131,6 +131,9 @@ async fn resolve_via_bootstrap(
             }
         };
         if let Ok(wire) = resp {
+            if !validate_response(&query, &wire).is_ok_and(|m| !m.tc && m.rcode == 0) {
+                continue;
+            }
             let mut ips = Vec::new();
             parse_dns_ips(&wire, &mut ips);
             if let Some(ip) = ips.into_iter().next() {
@@ -219,11 +222,30 @@ async fn open_dns_tcp_stream(
     }
 }
 
-async fn query_udp_direct_raw(
+fn matches_resolver(server: &DnsServerConfig, host: &str, port: u16) -> bool {
+    if server.port != port { return false; }
+    match (server.host.parse::<IpAddr>(), host.parse::<IpAddr>()) {
+        (Ok(expected), Ok(actual)) => expected.to_canonical() == actual.to_canonical(),
+        (Ok(_), Err(_)) => false,
+        // A named destination is resolved by the remote SOCKS server. Its
+        // dedicated association may return an IP instead of the original name.
+        (Err(_), Ok(_)) => true,
+        (Err(_), Err(_)) => server.host.trim_end_matches('.').eq_ignore_ascii_case(host.trim_end_matches('.')),
+    }
+}
+
+fn invalid_reply(stats: Option<&super::DnsStats>) {
+    if let Some(stats) = stats {
+        stats.invalid_responses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub(crate) async fn query_udp_direct_raw(
     dst: SocketAddr,
     query: &[u8],
     timeout: Duration,
     tproxy_mark: i32,
+    stats: Option<&super::DnsStats>,
 ) -> Result<Vec<u8>> {
     let bind_addr = if dst.is_ipv6() {
         SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
@@ -234,13 +256,8 @@ async fn query_udp_direct_raw(
         .await
         .map_err(CowError::Io)?;
     udp.send_to(query, dst).await.map_err(CowError::Io)?;
-    let expected_id = if query.len() >= 2 {
-        Some([query[0], query[1]])
-    } else {
-        None
-    };
     let expected_dst = unmap_sockaddr(dst);
-    let mut buf = vec![0u8; 4096];
+    let mut buf = vec![0u8; MAX_DNS_MSG_LEN];
 
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
@@ -252,13 +269,19 @@ async fn query_udp_direct_raw(
             .await
             .map_err(|_| CowError::Message("dns udp query timeout".into()))?
             .map_err(CowError::Io)?;
-        if unmap_sockaddr(from) != expected_dst || n < 12 {
+        if unmap_sockaddr(from) != expected_dst || validate_response(query, &buf[..n]).is_err() {
+            invalid_reply(stats);
             continue;
         }
-        if let Some(id) = expected_id {
-            if buf[0] != id[0] || buf[1] != id[1] {
-                continue;
+        if buf[2] & 2 != 0 {
+            let mut stream = crate::upstream::socket::connect_resolved([dst], timeout, tproxy_mark)
+                .await.map_err(CowError::Io)?;
+            let full = exchange_dns_tcp(&mut stream, query, timeout).await?;
+            if !validate_response(query, &full).is_ok_and(|m| !m.tc) {
+                invalid_reply(stats);
+                return Err(CowError::Message("invalid DNS TCP fallback response".into()));
             }
+            return Ok(full);
         }
         return Ok(buf[..n].to_vec());
     }
@@ -305,13 +328,8 @@ async fn query_udp_via_proxy(
         .await
         .map_err(CowError::Io)?;
 
-    let expected_id = if query.len() >= 2 {
-        Some([query[0], query[1]])
-    } else {
-        None
-    };
     let exp_relay = unmap_sockaddr(assoc.relay_addr);
-    let mut buf = vec![0u8; 4096];
+    let mut buf = vec![0u8; MAX_DNS_MSG_LEN];
     let deadline = tokio::time::Instant::now() + timeout;
 
     let _keep_ctrl_alive = &assoc.ctrl_conn;
@@ -325,18 +343,16 @@ async fn query_udp_via_proxy(
             .map_err(|_| CowError::Message("dns socks5 udp query timeout".into()))?
             .map_err(CowError::Io)?;
         if unmap_sockaddr(from) != exp_relay {
+            invalid_reply(Some(&state.dns.stats));
             continue;
         }
-        let Ok((_, _, payload)) = parse_socks_udp_packet(&buf[..n]) else {
+        let Ok((host, port, payload)) = parse_socks_udp_packet(&buf[..n]) else {
+            invalid_reply(Some(&state.dns.stats));
             continue;
         };
-        if payload.len() < 12 {
+        if !matches_resolver(server, &host, port) || validate_response(query, payload).is_err() {
+            invalid_reply(Some(&state.dns.stats));
             continue;
-        }
-        if let Some(id) = expected_id {
-            if payload[0] != id[0] || payload[1] != id[1] {
-                continue;
-            }
         }
         return Ok(payload.to_vec());
     }
@@ -582,10 +598,14 @@ async fn query_single_server(
                 )
                 .await?;
                 let dst = SocketAddr::new(ip, server.port);
-                query_udp_direct_raw(dst, query, timeout, state.config.tproxy_mark).await
+                query_udp_direct_raw(dst, query, timeout, state.config.tproxy_mark, Some(&state.dns.stats)).await
             }
             EffectiveDetour::DefaultProxy | EffectiveDetour::NamedProxy(_) => {
-                query_udp_via_proxy(state, server, detour, query, timeout).await
+                let wire = query_udp_via_proxy(state, server, detour, query, timeout).await?;
+                if wire[2] & 2 == 0 { return Ok(wire); }
+                let mut tcp = server.clone();
+                tcp.proto = DnsProto::Tcp;
+                query_pooled_stream(state, tls, &tcp, detour, query, timeout).await
             }
         },
         DnsProto::Tcp | DnsProto::Tls | DnsProto::Https => {
@@ -645,13 +665,18 @@ async fn query_pooled_stream(
         };
         match result {
             Ok((response, reusable)) => {
-                if response.len() < 12
-                    || query.len() < 12
-                    || response[..2] != query[..2]
-                    || response[2] & 0x80 == 0
-                {
+                if !validate_response(query, &response).is_ok_and(|meta| !meta.tc) {
+                    invalid_reply(Some(&state.dns.stats));
                     return Err(CowError::Message("invalid DNS upstream response".into()));
                 }
+                // Only count validated replies. A stale socket that needed
+                // a fresh retry did not actually serve the query.
+                let counter = if reused && attempt == 0 {
+                    &state.dns.stats.reused_stream_responses
+                } else {
+                    &state.dns.stats.fresh_stream_responses
+                };
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if reusable {
                     pool.put(key, generation, stream);
                 }
@@ -747,7 +772,7 @@ async fn query_prefer_family(
             state
                 .dns
                 .cache
-                .put(pref_key, pref_wire.clone(), &meta, Instant::now());
+                .put_if_current(pref_key, pref_wire.clone(), &meta, Instant::now(), plan.cache_generation);
         }
         if response_has_answer_type(&pref_wire, preferred_qtype) {
             return Ok(build_nodata_response(raw_query, q));

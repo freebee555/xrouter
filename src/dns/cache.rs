@@ -32,12 +32,14 @@ struct CachedEntry {
     expires_at: Instant,
     stale_until: Instant,
     last_access: u64,
+    refresh_after: Instant,
 }
 
 #[derive(Debug)]
 struct DnsCacheInner {
     entries: HashMap<DnsCacheKey, CachedEntry>,
     seq: u64,
+    generation: u64,
 }
 
 #[derive(Debug)]
@@ -53,6 +55,7 @@ impl DnsCache {
             inner: Mutex::new(DnsCacheInner {
                 entries: HashMap::new(),
                 seq: 0,
+                generation: 0,
             }),
         }
     }
@@ -70,7 +73,22 @@ impl DnsCache {
     }
 
     pub fn clear(&self) {
-        self.inner.lock().entries.clear();
+        let mut g = self.inner.lock();
+        g.generation = g.generation.wrapping_add(1);
+        g.entries.clear();
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.inner.lock().generation
+    }
+
+    pub fn reserve_refresh(&self, key: &DnsCacheKey, now: Instant, generation: u64) -> bool {
+        let mut g = self.inner.lock();
+        if g.generation != generation { return false; }
+        let Some(entry) = g.entries.get_mut(key) else { return false; };
+        if now < entry.refresh_after || now >= entry.stale_until { return false; }
+        entry.refresh_after = now + Duration::from_secs(5);
+        true
     }
 
     pub fn remove_domain(&self, domain: &str) {
@@ -83,6 +101,7 @@ impl DnsCache {
         }
         let suffix = format!(".{norm}");
         let mut g = self.inner.lock();
+        g.generation = g.generation.wrapping_add(1);
         g.entries
             .retain(|k, _| k.qname != norm && !k.qname.ends_with(&suffix));
     }
@@ -122,7 +141,19 @@ impl DnsCache {
         meta: &DnsResponseMeta,
         now: Instant,
     ) {
-        if !self.is_enabled() || meta.tc {
+        self.put_if_current(key, wire, meta, now, self.generation());
+    }
+
+    pub fn put_if_current(
+        &self,
+        key: DnsCacheKey,
+        wire: Vec<u8>,
+        meta: &DnsResponseMeta,
+        now: Instant,
+        generation: u64,
+    ) {
+        // Bound the wire data retained per entry, even for large TCP replies.
+        if !self.is_enabled() || meta.tc || meta.min_ttl == Some(0) || wire.len() > 16 * 1024 {
             return;
         }
         // Only cache NOERROR (0) and NXDOMAIN (3); never cache SERVFAIL/REFUSED/etc.
@@ -149,6 +180,7 @@ impl DnsCache {
         }
 
         let mut g = self.inner.lock();
+        if g.generation != generation { return; }
         if !g.entries.contains_key(&key) && g.entries.len() >= self.cfg.capacity {
             g.entries.retain(|_, e| now < e.stale_until);
             while g.entries.len() >= self.cfg.capacity {
@@ -166,9 +198,9 @@ impl DnsCache {
         }
         g.seq = g.seq.wrapping_add(1);
         let seq = g.seq;
-        let expires_at = now + ttl;
+        let Some(expires_at) = now.checked_add(ttl) else { return; };
         let stale_until = if self.cfg.serve_stale {
-            expires_at + STALE_SERVE_GRACE
+            expires_at.checked_add(STALE_SERVE_GRACE).unwrap_or(expires_at)
         } else {
             expires_at
         };
@@ -177,6 +209,7 @@ impl DnsCache {
             CachedEntry {
                 wire,
                 stored_at: now,
+                refresh_after: expires_at,
                 expires_at,
                 stale_until,
                 last_access: seq,
@@ -187,8 +220,9 @@ impl DnsCache {
 
 pub type SharedDnsResult = std::result::Result<Vec<u8>, String>;
 
+type Flights = Arc<Mutex<HashMap<(u64, DnsCacheKey), broadcast::Sender<SharedDnsResult>>>>;
 pub struct Singleflight {
-    inflight: Arc<Mutex<HashMap<DnsCacheKey, broadcast::Sender<SharedDnsResult>>>>,
+    inflight: Flights,
 }
 
 impl Default for Singleflight {
@@ -204,16 +238,17 @@ impl Singleflight {
         }
     }
 
-    pub fn acquire(&self, key: &DnsCacheKey) -> SingleflightRole {
+    pub fn acquire(&self, key: &DnsCacheKey, generation: u64) -> SingleflightRole {
+        let key = (generation, key.clone());
         let mut map = self.inflight.lock();
-        if let Some(tx) = map.get(key) {
+        if let Some(tx) = map.get(&key) {
             return SingleflightRole::Follower(tx.subscribe());
         }
         let (tx, _) = broadcast::channel(4);
         map.insert(key.clone(), tx.clone());
         SingleflightRole::Leader(SingleflightGuard {
             inflight: Arc::clone(&self.inflight),
-            key: key.clone(),
+            key,
             tx,
             completed: false,
         })
@@ -226,8 +261,8 @@ pub enum SingleflightRole {
 }
 
 pub struct SingleflightGuard {
-    inflight: Arc<Mutex<HashMap<DnsCacheKey, broadcast::Sender<SharedDnsResult>>>>,
-    key: DnsCacheKey,
+    inflight: Flights,
+    key: (u64, DnsCacheKey),
     tx: broadcast::Sender<SharedDnsResult>,
     completed: bool,
 }

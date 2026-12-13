@@ -6,6 +6,7 @@ pub mod error;
 pub mod inbound;
 pub mod observability;
 pub mod pac;
+mod persistence;
 pub mod route;
 pub mod ruleset;
 pub mod sniff;

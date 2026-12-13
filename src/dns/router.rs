@@ -29,9 +29,11 @@ pub struct DnsRoutePlan {
     pub reason: String,
     pub rule_proxy_name: String,
     pub route_cache_key: String,
+    pub cache_generation: u64,
 }
 
 pub fn decide_dns_route(state: &AppState, qname: &str) -> DnsRoutePlan {
+    let cache_generation = state.dns.cache.generation();
     let norm = qname.trim().trim_end_matches('.').to_ascii_lowercase();
     let url = Url {
         host_port: norm.clone(),
@@ -55,26 +57,22 @@ pub fn decide_dns_route(state: &AppState, qname: &str) -> DnsRoutePlan {
 
     match decision.mode {
         RouteMode::Block => DnsRoutePlan {
+            cache_generation,
             group: DnsUpstreamGroup::Block,
             reason: decision.reason,
             rule_proxy_name: String::new(),
             route_cache_key: "block".into(),
         },
         RouteMode::ProxyOnly | RouteMode::ProxyWithDirectFallback => {
-            let cache_key = if !decision.proxy_name.is_empty()
-                && state
-                    .config
-                    .dns
-                    .servers
-                    .proxy
-                    .iter()
-                    .any(|s| s.detour == "follow")
-            {
+            // Named routes can use a "follow" resolver in either the proxy
+            // group or its default fallback. Keep their answers separate.
+            let cache_key = if !decision.proxy_name.is_empty() {
                 format!("proxy:{}", decision.proxy_name)
             } else {
                 "proxy".to_string()
             };
             DnsRoutePlan {
+                cache_generation,
                 group: DnsUpstreamGroup::Proxy,
                 reason: decision.reason,
                 rule_proxy_name: decision.proxy_name,
@@ -89,6 +87,7 @@ pub fn decide_dns_route(state: &AppState, qname: &str) -> DnsRoutePlan {
                 || vc.is_confirmed_direct();
             if explicit_direct {
                 DnsRoutePlan {
+                    cache_generation,
                     group: DnsUpstreamGroup::Direct,
                     reason: decision.reason,
                     rule_proxy_name: String::new(),
@@ -96,6 +95,7 @@ pub fn decide_dns_route(state: &AppState, qname: &str) -> DnsRoutePlan {
                 }
             } else {
                 DnsRoutePlan {
+                    cache_generation,
                     group: DnsUpstreamGroup::Default,
                     reason: decision.reason,
                     rule_proxy_name: String::new(),
@@ -157,7 +157,6 @@ pub fn select_servers_for_plan<'a>(
 mod tests {
     use super::*;
     use crate::config::{Config, DnsProto, ParentKind, ParentProxyConfig, RuleAction, RuleSetConfig};
-    use crate::ruleset::parse_ruleset_bytes;
 
     fn test_dns_srv(addr: &str, detour: &str) -> DnsServerConfig {
         DnsServerConfig {
@@ -231,8 +230,10 @@ mod tests {
         cfg.dns.servers.direct = vec![test_dns_srv("udp://223.5.5.5:53", "direct")];
         // Leave proxy & default empty to verify strict non-leak fallback
         let state = AppState::build(cfg).unwrap();
-        // Verify rules compiled cleanly
-        let _ = parse_ruleset_bytes(br#"{"version":2,"rules":[]}"#, "json").unwrap();
+        // Check the two rulesets used by these routing assertions.
+        let sets = state.rules.statuses();
+        assert_eq!(sets.len(), 2);
+        assert!(sets.iter().all(|s| s.loaded && s.rule_count > 0 && s.last_error.is_empty()));
 
         assert_eq!(decide_dns_route(&state, "ad.doubleclick.net").group, DnsUpstreamGroup::Block);
         assert_eq!(decide_dns_route(&state, "manual-block.com").group, DnsUpstreamGroup::Block);

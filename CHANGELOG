@@ -1,3 +1,33 @@
+1.3.10 (2026-12-13)
+- fix(ruleset): reject partial downloads, HTTPS downgrades, incomplete SRS streams and rule sets with no usable entries. Stage updates before publication and keep active rules on failure.
+- fix(cache): reuse identical compiled rules and invalidate DNS cache only when remote content changes. Report failed updates and timeouts in the dashboard.
+- fix(storage): sync private temporary files and parent directories, replace individual files atomically, recover remote caches, site statistics and fault summaries from validated backups and retry failed fault writes.
+
+1.3.9 (2026-12-13)
+- feat(metrics): replace legacy runtime estimates with runtime.resources in /api/status. Sample process CPU, current and peak RSS, open descriptors, descriptor limit and OS threads. Read live Tokio worker and task counts.
+- feat(web): separate process resources, connection quotas and UDP diagnostics. Highlight descriptor pressure and delayed samples.
+- feat(dns): report idle pooled connections and validated responses on new and reused streams.
+
+1.3.8 (2026-12-13)
+- feat(limits): share global and per-IP TCP, pending handshake and UDP quotas across proxy listeners. Reject excess new flows without evicting active TPROXY sessions.
+- fix(socks5): time out incomplete UDP ASSOCIATE addresses and observe TCP control closure in the session loop.
+- feat(dns): share a configurable foreground query limit between UDP and TCP.
+- feat(web): show quota usage and distinguish per-client and global rejections from forwarding errors.
+
+1.3.7 (2026-12-13)
+- fix(dns): validate upstream questions, record boundaries and reply sources. Retry truncated UDP replies over TCP on the same DNS route.
+- feat(dns): default to loopback, private and link-local clients. Add dns.allowedClients and dns.maxQueriesPerSecond (300 per IP across UDP and TCP, 0 disables the rate limit).
+- fix(dns): isolate EDNS options and named routes, bound stale refresh concurrency and prevent in-flight lookups from restoring invalidated entries.
+- feat(web): expose DNS admission, invalid response and background refresh counters.
+
+1.3.6 (2026-12-13)
+- fix(tproxy): pin shared or dedicated SOCKS5 UDP associations per flow and proxy. Isolate sniffed domains and conflicting destinations. Match shared replies by exact IP and port and reserve retired destinations against late replies.
+- fix(tproxy): prevent stale control EOF, receive errors or send failures from removing a newer shared UDP association.
+- feat(web): show dedicated associations and separate UDP rule blocks, port and loop prevention, QUIC policy drops, other drops and reply failures. Preserve the existing aggregate API field.
+
+1.3.5 (2026-12-13)
+- change(udp): default QUIC policy to allow for TPROXY and SOCKS5/Mixed UDP. Preserve explicit policy settings and block rules.
+
 1.3.4 (2026-12-13)
 - fix(dns): restrict .lan queries on direct and default routes to local or private IP resolvers reached directly. Return NODATA when none are configured.
 - fix(dns): validate incoming UDP and TCP queries before routing and count rejected queries separately.

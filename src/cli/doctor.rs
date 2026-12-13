@@ -1,3 +1,4 @@
+use crate::observability::resources::get_nofile_limit;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
@@ -92,25 +93,6 @@ pub fn parse_policy_routing_output(
 
     let has_fw_rule = fw_out.to_ascii_lowercase().contains("tproxy");
     (table_name, has_local_route, has_fw_rule)
-}
-
-#[cfg(unix)]
-fn get_nofile_limit() -> Option<(u64, u64)> {
-    let mut rlim = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) };
-    if rc == 0 {
-        Some((rlim.rlim_cur, rlim.rlim_max))
-    } else {
-        None
-    }
-}
-
-#[cfg(not(unix))]
-fn get_nofile_limit() -> Option<(u64, u64)> {
-    None
 }
 
 fn has_tproxy_listener_configured(cfg: &Config) -> bool {

@@ -9,7 +9,7 @@ use tokio::sync::watch;
 use crate::error::CowError;
 use crate::inbound::http::CLIENT_CONN_TIMEOUT;
 use crate::inbound::relay::relay_tunnel_with_retry;
-use crate::inbound::socks5_udp::handle_socks_udp_associate;
+use crate::inbound::socks5_udp::start_udp_association;
 use crate::route::race::route_connect_with_meta;
 use crate::state::AppState;
 use crate::url::{join_host_port, Url};
@@ -39,13 +39,10 @@ pub async fn serve_socks5_listener(
                 match res {
                     Ok((stream, remote)) => {
                         let local = stream.local_addr().ok();
+                        let Some(permit) = state.admit_tcp(Some(remote)) else { continue; };
                         let st = Arc::clone(&state);
                         tokio::spawn(async move {
-                            st.health.inc_cli();
-                            st.health.inc_task();
-                            handle_socks_connection(st.clone(), stream, Some(remote), local).await;
-                            st.health.dec_task();
-                            st.health.dec_cli();
+                            handle_socks_connection_admitted(st, stream, Some(remote), local, permit).await;
                         });
                     }
                     Err(e) => {
@@ -61,9 +58,22 @@ pub async fn serve_socks5_listener(
 
 pub async fn handle_socks_connection<S>(
     state: Arc<AppState>,
+    client: S,
+    remote_addr: Option<SocketAddr>,
+    local_addr: Option<SocketAddr>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let Some(permit) = state.admit_tcp(remote_addr) else { return; };
+    handle_socks_connection_admitted(state, client, remote_addr, local_addr, permit).await;
+}
+
+pub(super) async fn handle_socks_connection_admitted<S>(
+    state: Arc<AppState>,
     mut client: S,
     remote_addr: Option<SocketAddr>,
     local_addr: Option<SocketAddr>,
+    mut permit: super::limits::Permit,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -87,27 +97,23 @@ pub async fn handle_socks_connection<S>(
         return;
     };
 
-    match req[1] {
-        0x01 => {} // CONNECT
-        0x03 => {
-            handle_socks_udp_associate(state, client, req[3], remote_addr, local_addr).await;
-            return;
-        }
-        _ => {
-            let _ = send_socks_reply(&mut client, 0x07).await;
-            return;
-        }
+    if !matches!(req[1], 0x01 | 0x03) {
+        let _ = send_socks_reply(&mut client, 0x07).await;
+        return;
     }
-
-    let Ok(Ok(Some((host_port, _)))) = tokio::time::timeout(
+    let udp = req[1] == 0x03;
+    let Ok(Ok(Some((host_port, port)))) = tokio::time::timeout(
         CLIENT_CONN_TIMEOUT,
-        read_socks_addr(&mut client, req[3], false),
-    )
-    .await
-    else {
+        read_socks_addr(&mut client, req[3], udp),
+    ).await else {
         let _ = send_socks_reply(&mut client, 0x08).await;
         return;
     };
+    permit.ready();
+    if udp {
+        start_udp_association(state, client, port, remote_addr, local_addr).await;
+        return;
+    }
 
     let mut url = Url::default();
     url.parse_host_port(&host_port);

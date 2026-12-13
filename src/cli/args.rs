@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use crate::config::parse_go_duration;
+use crate::config::parse_duration;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
@@ -254,7 +254,7 @@ pub fn parse_doctor_args(args: &[String]) -> Result<DoctorArgs, String> {
             }
             "timeout" => {
                 let v = take_value(name, inline, args, &mut i)?;
-                out.timeout = parse_go_duration(&v).map_err(|e| e.to_string())?;
+                out.timeout = parse_duration(&v).map_err(|e| e.to_string())?;
             }
             "target" => out.target = take_value(name, inline, args, &mut i)?,
             "h" | "help" => return Err("help".into()),

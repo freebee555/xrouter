@@ -135,6 +135,9 @@ fn format_host_header(host: &str, port: u16, scheme: &str) -> String {
 
 fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl> {
     let no_frag = raw.trim().split('#').next().unwrap_or("").trim();
+    if no_frag.contains(|c: char| c.is_control() || c.is_whitespace()) {
+        return Err(CowError::Message("invalid character in ruleSet URL".into()));
+    }
     let idx = no_frag
         .find("://")
         .ok_or_else(|| CowError::Message(format!("invalid ruleSet URL {raw:?}: missing scheme")))?;
@@ -200,8 +203,20 @@ fn resolve_redirect_url(base: &ParsedHttpUrl, location: &str) -> Result<ParsedHt
     if loc.is_empty() {
         return Err(CowError::Message("empty Location redirect header".into()));
     }
-    if loc.starts_with("http://") || loc.starts_with("https://") {
-        return parse_http_url(loc);
+    if loc.contains(|c: char| c.is_control() || c.is_whitespace()) {
+        return Err(CowError::Message("invalid redirect location".into()));
+    }
+    if loc
+        .split_once("://")
+        .is_some_and(|(scheme, _)| !scheme.contains(['/', '?']))
+    {
+        let target = parse_http_url(loc)?;
+        if base.scheme == "https" && target.scheme != "https" {
+            return Err(CowError::Message(
+                "refusing HTTPS downgrade for ruleSet".into(),
+            ));
+        }
+        return Ok(target);
     }
     if let Some(after_slashes) = loc.strip_prefix("//") {
         return parse_http_url(&format!("{}://{after_slashes}", base.scheme));
@@ -307,14 +322,20 @@ async fn read_http_head<S: AsyncRead + Unpin>(
             let parsed_len = val.parse::<usize>().map_err(|_| {
                 CowError::Message(format!("invalid Content-Length header: {val:?}"))
             })?;
-            content_length = Some(parsed_len);
-        } else if key.eq_ignore_ascii_case("transfer-encoding")
-            && val
-                .split(',')
-                .any(|part| part.trim().eq_ignore_ascii_case("chunked"))
-        {
+            if content_length.replace(parsed_len).is_some() {
+                return Err(CowError::Message("duplicate Content-Length".into()));
+            }
+        } else if key.eq_ignore_ascii_case("transfer-encoding") {
+            if chunked || !val.eq_ignore_ascii_case("chunked") {
+                return Err(CowError::Message("unsupported Transfer-Encoding".into()));
+            }
             chunked = true;
+        } else if key.eq_ignore_ascii_case("content-range") {
+            return Err(CowError::Message("partial ruleSet response".into()));
         }
+    }
+    if chunked && content_length.is_some() {
+        return Err(CowError::Message("ambiguous response length".into()));
     }
 
     Ok(HttpResponseHead {
@@ -398,6 +419,7 @@ async fn read_chunked_body<S: AsyncRead + Unpin>(
 ) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut cursor = 0usize;
+    let mut trailers = None;
     let mut tmp = [0u8; 8192];
 
     loop {
@@ -422,6 +444,22 @@ async fn read_chunked_body<S: AsyncRead + Unpin>(
             raw_buf.extend_from_slice(&tmp[..n]);
         };
 
+        if line_end - cursor > 1024 {
+            return Err(CowError::Message("chunk line too long".into()));
+        }
+        if let Some(start) = trailers {
+            if line_end - start > MAX_HTTP_HEADER_BYTES {
+                return Err(CowError::Message("chunk trailers too large".into()));
+            }
+            if line_end == cursor {
+                break;
+            }
+            if !raw_buf[cursor..line_end].contains(&b':') {
+                return Err(CowError::Message("invalid chunk trailer".into()));
+            }
+            cursor = line_end + 2;
+            continue;
+        }
         let size_line = std::str::from_utf8(&raw_buf[cursor..line_end])
             .map_err(|e| CowError::Message(format!("invalid UTF-8 in chunk header: {e}")))?;
         let hex_str = size_line.split(';').next().unwrap_or("").trim();
@@ -431,9 +469,10 @@ async fn read_chunked_body<S: AsyncRead + Unpin>(
         cursor = line_end + 2;
 
         if chunk_len == 0 {
-            break;
+            trailers = Some(cursor);
+            continue;
         }
-        if out.len() + chunk_len > MAX_RULESET_DOWNLOAD_BYTES {
+        if chunk_len > MAX_RULESET_DOWNLOAD_BYTES - out.len() {
             return Err(CowError::Message(format!(
                 "ruleSet exceeds max allowed size ({MAX_RULESET_DOWNLOAD_BYTES} bytes)"
             )));
@@ -498,7 +537,9 @@ async fn fetch_http_once(
         } else {
             let s = connect_tcp_with_mark(&route_url.host_port, dial_rem, state.config.tproxy_mark)
                 .await
-                .map_err(|e| CowError::Message(format!("tcp connect {}: {e}", route_url.host_port)))?;
+                .map_err(|e| {
+                    CowError::Message(format!("tcp connect {}: {e}", route_url.host_port))
+                })?;
             Box::new(s)
         };
 
@@ -510,9 +551,7 @@ async fn fetch_http_once(
             let tls = tokio::time::timeout(tls_rem, state.dns.tls.connect(sni, tcp_stream))
                 .await
                 .map_err(|_| CowError::Message(format!("TLS handshake {} timeout", current.host)))?
-                .map_err(|e| {
-                    CowError::Message(format!("TLS handshake {}: {e}", current.host))
-                })?;
+                .map_err(|e| CowError::Message(format!("TLS handshake {}: {e}", current.host)))?;
             Box::new(tls)
         } else {
             tcp_stream
@@ -541,7 +580,7 @@ async fn fetch_http_once(
             continue;
         }
 
-        if !(200..300).contains(&head.status) {
+        if head.status != 200 {
             return Err(CowError::Message(format!("HTTP {}", head.status)));
         }
 
@@ -674,14 +713,24 @@ mod tests {
         })
         .unwrap();
 
-        let body1 = fetch_http_once(&state, &format!("http://{addr}/plain"), false, Duration::from_secs(2))
-            .await
-            .unwrap();
+        let body1 = fetch_http_once(
+            &state,
+            &format!("http://{addr}/plain"),
+            false,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
         assert_eq!(body1, b"abc");
 
-        let body2 = fetch_http_once(&state, &format!("http://{addr}/redir"), false, Duration::from_secs(2))
-            .await
-            .unwrap();
+        let body2 = fetch_http_once(
+            &state,
+            &format!("http://{addr}/redir"),
+            false,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
         assert_eq!(body2, b"hello world");
 
         let err_404 = fetch_http_once(
@@ -767,9 +816,38 @@ mod tests {
         .unwrap();
         assert_eq!(body, b"PASS");
         // ATYP=0x03 confirms domain name was sent for proxy-side resolution (no local DNS leak)
-        assert_eq!(captured_atyp.load(std::sync::atomic::Ordering::SeqCst), 0x03);
+        assert_eq!(
+            captured_atyp.load(std::sync::atomic::Ordering::SeqCst),
+            0x03
+        );
         assert_eq!(&*captured_host.lock(), "raw.githubusercontent.com");
 
         srv.abort();
+    }
+}
+
+#[cfg(test)]
+mod response_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rejects_downgrade_ambiguous_and_incomplete_responses() {
+        let base = parse_http_url("https://example.org/test").unwrap();
+        assert!(resolve_redirect_url(&base, "HTTP://example.org/test").is_err());
+        assert!(parse_http_url("https://example.org/a\r\nb").is_err());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut head =
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n"[..];
+        assert!(read_http_head(&mut head, deadline).await.is_err());
+        for data in [
+            b"1\r\nx\r\n0\r\n".as_slice(),
+            b"1\r\nx\r\nffffffffffffffff\r\n",
+        ] {
+            assert!(
+                read_chunked_body(&mut tokio::io::empty(), data.to_vec(), deadline)
+                    .await
+                    .is_err()
+            );
+        }
     }
 }

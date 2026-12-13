@@ -39,6 +39,7 @@ pub struct AppState {
 
 impl AppState {
     pub fn build(cfg: Config) -> Result<Arc<Self>> {
+        cfg.limits.validate()?;
         let auth = AuthManager::from_config(&cfg)?;
         let parents = Arc::new(ParentManager::from_config(&cfg));
         let site_stat = Arc::new(SiteStat::new());
@@ -57,7 +58,7 @@ impl AppState {
         rules.load_initial(&cfg.rule_sets, &cfg.rule_cache_dir);
 
         let timeouts = Arc::new(TimeoutEstimator::from_config(&cfg));
-        let dns = Arc::new(DnsService::new(&cfg.dns));
+        let dns = Arc::new(DnsService::with_limit(&cfg.dns, cfg.limits.max_dns_queries));
         let self_listen_hosts = compute_self_listen_hosts(&cfg);
 
         Ok(Arc::new(Self {
@@ -77,6 +78,14 @@ impl AppState {
             dns,
             self_listen_hosts,
         }))
+    }
+
+    pub async fn refresh_remote_rules(&self) -> (Vec<crate::ruleset::RuleSetStatus>, bool) {
+        let (statuses, started, changed) = self.rules.try_update_with_changes(true).await;
+        if changed {
+            self.dns.clear_cache();
+        }
+        (statuses, started)
     }
 
     pub fn reload_rules(&self) {

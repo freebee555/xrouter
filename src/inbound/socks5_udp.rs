@@ -7,10 +7,9 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::Notify;
 
 use crate::error::{CowError, Result};
-use crate::inbound::socks5::{read_socks_addr, send_socks_reply};
+use crate::inbound::socks5::send_socks_reply;
 use crate::observability::events::RouteEvent;
 use crate::route::decision::{decide_initial_route, RouteMode};
 use crate::observability::health::UdpDropReason;
@@ -20,7 +19,6 @@ use crate::upstream::socks5::SocksUdpAssoc;
 use crate::url::{host_to_domain, join_host_port, split_host_port, Url};
 
 pub const MAX_SOCKS_UDP_PACKET_SIZE: usize = 65535;
-pub const DEFAULT_MAX_SOCKS_UDP_SESSIONS: i64 = 256;
 pub const DEFAULT_SOCKS_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 pub const DEFAULT_SOCKS_UDP_TARGET_TTL: Duration = Duration::from_secs(3 * 60);
 pub const MAX_SOCKS_UDP_TARGETS: usize = 512;
@@ -279,37 +277,33 @@ pub async fn handle_socks_udp_associate<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let Ok(Some((_, req_port))) = read_socks_addr(&mut client_conn, atyp, true).await else {
+    let Some(mut permit) = state.admit_tcp(remote_addr) else { return; };
+    let Ok(Ok(Some((_, port)))) = tokio::time::timeout(
+        super::http::CLIENT_CONN_TIMEOUT,
+        super::socks5::read_socks_addr(&mut client_conn, atyp, true),
+    ).await else {
         let _ = send_socks_reply(&mut client_conn, 0x08).await;
         return;
     };
+    permit.ready();
+    start_udp_association(state, client_conn, port, remote_addr, local_addr).await;
+}
 
-    let client_ip_str = remote_addr.map(|a| a.ip().to_string()).unwrap_or_default();
-    if !state
-        .health
-        .try_acquire_socks_udp_slot(DEFAULT_MAX_SOCKS_UDP_SESSIONS)
-    {
-        state.health.inc_udp_drop(UdpDropReason::SocksSessionLimit);
-        state.faults.record(
-            "socks-udp",
-            &client_ip_str,
-            "",
-            &format!("active sessions reached limit ({DEFAULT_MAX_SOCKS_UDP_SESSIONS})"),
-        );
-        tracing::error!(
-            "socks5 udp associate rejected: active sessions reached limit ({DEFAULT_MAX_SOCKS_UDP_SESSIONS})"
-        );
+pub(super) async fn start_udp_association<S>(
+    state: Arc<AppState>,
+    mut client_conn: S,
+    req_port: u16,
+    remote_addr: Option<SocketAddr>,
+    local_addr: Option<SocketAddr>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let ip = remote_addr.map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |a| a.ip());
+    let Some(_slot) = state.admit_udp(ip, true) else {
         let _ = send_socks_reply(&mut client_conn, 0x01).await;
         return;
-    }
-
-    struct SlotGuard(Arc<AppState>);
-    impl Drop for SlotGuard {
-        fn drop(&mut self) {
-            self.0.health.dec_socks_udp();
-        }
-    }
-    let _slot_guard = SlotGuard(Arc::clone(&state));
+    };
+    let client_ip_str = remote_addr.map(|a| a.ip().to_string()).unwrap_or_default();
 
     let local_ip = local_addr.map(|a| a.ip());
     let bind_addr = match local_ip {
@@ -363,7 +357,6 @@ pub async fn handle_socks_udp_associate<S>(
         logged_dst: Mutex::new(HashMap::new()),
         last_denied_log: Mutex::new(None),
         last_activity_ms: AtomicI64::new(now_epoch_ms()),
-        close_notify: Notify::new(),
     });
 
     sess.run(client_conn).await;
@@ -397,7 +390,6 @@ struct SocksUdpSession {
     logged_dst: Mutex<HashMap<String, ()>>,
     last_denied_log: Mutex<Option<Instant>>,
     last_activity_ms: AtomicI64,
-    close_notify: Notify,
 }
 
 impl SocksUdpSession {
@@ -788,26 +780,15 @@ impl SocksUdpSession {
     }
 
     async fn run<S: AsyncRead + Unpin + Send + 'static>(self: Arc<Self>, mut client_conn: S) {
-        let sess_ctrl = Arc::clone(&self);
-        let ctrl_task = tokio::spawn(async move {
-            let mut b = [0u8; 64];
-            loop {
-                match client_conn.read(&mut b).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {}
-                }
-            }
-            sess_ctrl.close_notify.notify_waiters();
-        });
-
+        let mut control = [0u8; 64];
         let mut buf = vec![0u8; MAX_SOCKS_UDP_PACKET_SIZE];
         let mut idle_tick = tokio::time::interval(Duration::from_secs(30));
         idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             tokio::select! {
-                _ = self.close_notify.notified() => {
-                    break;
+                read = client_conn.read(&mut control) => {
+                    if matches!(read, Ok(0) | Err(_)) { break; }
                 }
                 _ = idle_tick.tick() => {
                     let last = self.last_activity_ms.load(Ordering::Relaxed);
@@ -946,7 +927,6 @@ impl SocksUdpSession {
             }
         }
 
-        ctrl_task.abort();
         self.reset_direct(None).await;
         self.default_upstream.lock().await.take();
         self.named_upstreams.lock().await.clear();

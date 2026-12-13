@@ -197,12 +197,20 @@ async fn test_web_auth_csrf_status_rule_diagnose_and_faults() {
         .unwrap();
     assert_eq!(r.status(), reqwest::StatusCode::FORBIDDEN);
 
-    // 4. GET /api/status matches legacy-go camelCase schema
+    // 4. GET /api/status reports runtime metrics in camelCase
     let (code, status_json) = get_json(&client, &format!("{base}/api/status"), &auth_hdr).await;
     assert_eq!(code, 200);
     assert_eq!(status_json["version"], xrouter::VERSION);
     assert_eq!(status_json["listenAddrs"][0], "http://127.0.0.1:7777");
     assert!(status_json["statsSummary"].is_object());
+    let resources = &status_json["runtime"]["resources"];
+    assert!(resources["tokioTasks"].is_number());
+    assert!(resources["tokioWorkers"].is_number());
+    assert!(resources["sampleAgeMs"].is_number());
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    for key in ["rssBytes", "peakRssBytes", "threads", "openFds", "fdLimit"] {
+        assert!(resources[key].as_u64().unwrap() > 0, "{key}");
+    }
     assert!(status_json["configFiles"]["directFile"].is_string());
     assert!(status_json["configFiles"]["proxyFile"].is_string());
     assert!(status_json["configFiles"]["blockFile"].is_string());

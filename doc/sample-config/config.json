@@ -20,7 +20,7 @@
 
   // 3. 路由策略与规则集
   "routing": {
-    "quicPolicy": "block-proxy",
+    "quicPolicy": "allow",
     "alwaysProxy": false,
     "raceDelay": "500ms",
     "dialTimeout": "5s",
@@ -86,6 +86,10 @@
     "enabled": false,
     "listen": "127.0.0.1",
     "port": 53,
+    // 默认允许回环、私网、链路本地来源。显式列表会替换默认值，空列表拒绝所有来源。
+    // "allowedClients": ["127.0.0.1", "::1", "192.168.1.0/24", "fd00::/8"],
+    // 每个来源 IP 的 UDP 和 TCP 合计每秒查询上限，0 关闭限速
+    "maxQueriesPerSecond": 300,
     "protocols": ["udp", "tcp"],
     "timeout": "3s",
     "blockResponse": "nxdomain",
@@ -114,7 +118,18 @@
     }
   },
 
-  // 9. 运行时参数
+  // 9. 入口并发配额。各代理入口共享，按来源 IP 计数，每项范围 1 到 65535。
+  "limits": {
+    "maxTcpConnections": 4096,
+    "maxTcpConnectionsPerClient": 512,
+    "maxPendingHandshakes": 256,
+    "maxPendingHandshakesPerClient": 64,
+    "maxUdpFlows": 512,
+    "maxUdpFlowsPerClient": 256,
+    "maxDnsQueries": 512
+  },
+
+  // 10. 运行时参数
   "runtime": {
     "core": 2,
     "logFile": ""

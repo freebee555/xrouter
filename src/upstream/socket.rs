@@ -128,6 +128,16 @@ pub async fn connect_tcp_with_mark(
     tproxy_mark: i32,
 ) -> io::Result<TcpStream> {
     let addrs = resolve_tcp_addrs(addr_str, timeout, tproxy_mark).await?;
+    connect_resolved(addrs, timeout, tproxy_mark).await
+}
+
+pub(crate) async fn connect_resolved(
+    addrs: impl IntoIterator<Item = SocketAddr>,
+    timeout: Duration,
+    tproxy_mark: i32,
+) -> io::Result<TcpStream> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = tproxy_mark;
     let mut last_err = None;
     for sa in addrs {
         let sock = if sa.is_ipv4() {
@@ -255,23 +265,15 @@ async fn resolve_via_marked_dns(
         ));
     }
     for ns in nameservers {
-        let bind_addr = if ns.is_ipv4() {
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
-        } else {
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
-        };
-        let Ok(udp) = listen_outbound_udp(bind_addr, tproxy_mark).await else {
-            continue;
-        };
         let ns_addr = SocketAddr::new(ns, 53);
         let mut results = Vec::new();
         for qtype in [1u16, 28u16] {
             let query = build_dns_query(host, qtype);
-            if udp.send_to(&query, ns_addr).await.is_ok() {
-                let mut buf = [0u8; 1500];
-                if let Ok(Ok((n, _))) = tokio::time::timeout(timeout, udp.recv_from(&mut buf)).await
-                {
-                    parse_dns_ips(&buf[..n], &mut results);
+            if let Ok(wire) = crate::dns::upstream::query_udp_direct_raw(
+                ns_addr, &query, timeout, tproxy_mark, None,
+            ).await {
+                if wire[3] & 15 == 0 {
+                    parse_dns_ips(&wire, &mut results);
                 }
             }
         }

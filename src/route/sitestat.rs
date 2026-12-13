@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -718,25 +717,23 @@ impl SiteStat {
     }
 
     pub fn load_with_backup(&self, cfg: &Config) {
-        if self
-            .load(
-                &cfg.stat_file,
-                &cfg.direct_file,
-                &cfg.proxy_file,
-                &cfg.block_file,
-            )
-            .is_err()
-        {
-            self.vcnt.write().clear();
-            let bak = format!("{}.bak", cfg.stat_file);
-            if self
-                .load(&bak, &cfg.direct_file, &cfg.proxy_file, &cfg.block_file)
-                .is_err()
-            {
-                self.vcnt.write().clear();
-                let _ = self.load("", &cfg.direct_file, &cfg.proxy_file, &cfg.block_file);
+        if !cfg.stat_file.is_empty() {
+            match crate::persistence::load(&cfg.stat_file, usize::MAX, |bytes| {
+                serde_json::from_slice::<SiteStatFile>(bytes)
+                    .map_err(|e| CowError::Message(format!("decode stat: {e}")))
+            }) {
+                Ok(Some(parsed)) => {
+                    *self.update.lock() = parsed.update;
+                    let mut map = self.vcnt.write();
+                    for (k, v) in parsed.site_info {
+                        map.insert(k, VisitCnt::from_data(v));
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => tracing::error!("failed to load site statistics: {e}"),
             }
         }
+        let _ = self.load("", &cfg.direct_file, &cfg.proxy_file, &cfg.block_file);
     }
 
     pub fn store(&self, stat_path: &str) -> Result<()> {
@@ -746,15 +743,9 @@ impl SiteStat {
         let now = Instant::now();
         let today = StatDate::today();
 
-        let (save_update, saved_info) = {
-            let mut upd = self.update.lock();
-            if upd.is_zero() {
-                *upd = today;
-            }
-            let keep_stale = upd.is_stale();
-            let next_upd = today;
-            *upd = next_upd;
-
+        let saved_info = {
+            let upd = self.update.lock();
+            let keep_stale = !upd.is_zero() && upd.is_stale();
             let map = self.vcnt.read();
             let mut saved = HashMap::new();
             for (site, vc) in map.iter() {
@@ -763,19 +754,19 @@ impl SiteStat {
                 }
                 saved.insert(site.clone(), vc.snapshot());
             }
-            (next_upd, saved)
+            saved
         };
 
-        self.prune_memory(now);
-
         let file_obj = SiteStatFile {
-            update: save_update,
+            update: today,
             site_info: saved_info,
         };
         let data = serde_json::to_vec_pretty(&file_obj)
             .map_err(|e| CowError::Message(format!("marshal site stat: {e}")))?;
 
         write_file_bytes_atomic(stat_path, &data)?;
+        *self.update.lock() = today;
+        self.prune_memory(now);
         Ok(())
     }
 
@@ -784,7 +775,10 @@ impl SiteStat {
         if self.fini.load(Ordering::SeqCst) {
             return;
         }
-        let _ = self.store(&cfg.stat_file);
+        if let Err(e) = self.store(&cfg.stat_file) {
+            tracing::error!("failed to store site statistics: {e}");
+            return;
+        }
         if is_exit {
             self.fini.store(true, Ordering::SeqCst);
         }
@@ -1018,7 +1012,9 @@ fn restore_rule_file(fpath: &str, snap: Option<Vec<u8>>) {
     }
     match snap {
         Some(orig) => {
-            let _ = write_file_bytes_atomic(fpath, &orig);
+            if let Err(e) = crate::persistence::write(fpath, &orig, false) {
+                tracing::error!("failed to restore {fpath}: {e}");
+            }
         }
         None => {
             let _ = std::fs::remove_file(fpath);
@@ -1128,35 +1124,7 @@ fn read_file_lines(fpath: &str) -> Result<(Vec<String>, bool)> {
 }
 
 pub fn write_file_bytes_atomic(fpath: &str, data: &[u8]) -> Result<()> {
-    if fpath.is_empty() {
-        return Ok(());
-    }
-    let path = Path::new(fpath);
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(dir)?;
-
-    let pid = std::process::id();
-    let rnd: u32 = rand::thread_rng().gen();
-    let tmp_path = dir.join(format!(".xroutertmp-{pid}-{rnd}"));
-    std::fs::write(&tmp_path, data)?;
-
-    let bak_path = format!("{fpath}.bak");
-    let _ = std::fs::remove_file(&bak_path);
-    let had_orig = path.exists();
-    if had_orig {
-        if let Err(e) = std::fs::rename(path, &bak_path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(CowError::Io(e));
-        }
-    }
-    if let Err(e) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        if had_orig {
-            let _ = std::fs::rename(&bak_path, path);
-        }
-        return Err(CowError::Io(e));
-    }
-    Ok(())
+    Ok(crate::persistence::write(fpath, data, true)?)
 }
 
 fn update_rule_file(fpath: &str, site: &str, add: bool) -> Result<()> {

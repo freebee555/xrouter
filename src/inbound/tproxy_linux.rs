@@ -15,7 +15,7 @@ use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{watch, Semaphore};
 
 use crate::inbound::socks5_udp::{unmap_sockaddr, MAX_SOCKS_UDP_PACKET_SIZE};
-use crate::inbound::tproxy::{handle_tproxy_tcp_conn, is_tproxy_self_target};
+use crate::inbound::tproxy::{handle_tproxy_tcp_conn_admitted, is_tproxy_self_target};
 use crate::inbound::tproxy_udp::{parse_orig_dst_sockaddr, TProxyReplyWriter, TProxyUdpManager};
 use crate::observability::health::UdpDropReason;
 use crate::state::AppState;
@@ -386,13 +386,10 @@ pub async fn serve_tproxy_linux(
                         if is_tproxy_self_target(orig_dst, &addr) {
                             continue;
                         }
+                        let Some(permit) = state.admit_tcp(Some(remote)) else { continue; };
                         let st = Arc::clone(&state);
                         tokio::spawn(async move {
-                            st.health.inc_cli();
-                            st.health.inc_task();
-                            handle_tproxy_tcp_conn(st.clone(), stream, Some(remote), orig_dst).await;
-                            st.health.dec_task();
-                            st.health.dec_cli();
+                            handle_tproxy_tcp_conn_admitted(st, stream, Some(remote), orig_dst, permit).await;
                         });
                     }
                     Err(e) => {

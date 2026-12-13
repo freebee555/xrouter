@@ -7,7 +7,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
 use crate::route::sitestat::write_file_bytes_atomic;
-use crate::ruleset::read_file_limited;
 
 pub const DEFAULT_MAX_FAULT_ENTRIES: usize = 100;
 pub const FAULT_DEDUP_WINDOW: Duration = Duration::from_secs(60);
@@ -150,17 +149,10 @@ impl FaultStore {
         if path.is_empty() {
             return Ok(());
         }
-        let data = match read_file_limited(path, 2 << 20) {
-            Ok(d) => d,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e.into()),
-        };
-        let text = String::from_utf8_lossy(&data);
-        if text.trim().is_empty() {
-            return Ok(());
-        }
-        let mut loaded: Vec<FaultEntry> = serde_json::from_slice(&data)
-            .map_err(|e| crate::error::CowError::Message(format!("decode faults file {path}: {e}")))?;
+        let Some(mut loaded) = crate::persistence::load(path, 2 << 20, |data| {
+            serde_json::from_slice::<Vec<FaultEntry>>(data)
+                .map_err(|e| crate::error::CowError::Message(format!("decode faults file {path}: {e}")))
+        })? else { return Ok(()); };
         let mut g = self.inner.lock();
         if loaded.len() > g.max_entries {
             loaded.truncate(g.max_entries);
@@ -183,6 +175,7 @@ impl FaultStore {
     }
 
     pub fn flush(&self) -> Result<()> {
+        let _p = self.persist_mu.lock();
         let (path, snapshot) = {
             let mut g = self.inner.lock();
             if g.path.is_empty() || !g.dirty {
@@ -193,10 +186,13 @@ impl FaultStore {
             g.dirty = false;
             (g.path.clone(), snap)
         };
-        let data = serde_json::to_vec_pretty(&snapshot)
-            .map_err(|e| crate::error::CowError::Message(format!("marshal faults: {e}")))?;
-        let _p = self.persist_mu.lock();
-        write_file_bytes_atomic(&path, &data)
+        let result = serde_json::to_vec_pretty(&snapshot)
+            .map_err(|e| crate::error::CowError::Message(format!("marshal faults: {e}")))
+            .and_then(|data| write_file_bytes_atomic(&path, &data));
+        if result.is_err() {
+            self.inner.lock().dirty = true;
+        }
+        result
     }
 
     pub fn count(&self) -> usize {

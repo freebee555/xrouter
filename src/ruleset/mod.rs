@@ -19,6 +19,7 @@ use tokio::sync::Mutex;
 use crate::config::{RuleAction, RuleSetConfig};
 use crate::error::{CowError, Result};
 use crate::observability::faults::FaultStore;
+use crate::persistence::PendingWrite;
 use crate::ruleset::compiled::{unmap_ip, CompiledRule};
 use crate::ruleset::json::parse_json_ruleset;
 use crate::ruleset::srs::parse_srs_ruleset;
@@ -63,7 +64,8 @@ pub struct CompiledRuleSet {
     pub loaded: bool,
     pub last_updated: Option<SystemTime>,
     pub last_error: String,
-    pub hits: AtomicI64,
+    pub hits: Arc<AtomicI64>,
+    digest: Option<[u8; 32]>,
 }
 
 impl CompiledRuleSet {
@@ -117,7 +119,8 @@ impl CompiledRuleSet {
             loaded: existing.loaded,
             last_updated: existing.last_updated,
             last_error: new_error,
-            hits: AtomicI64::new(existing.hits.load(Ordering::Relaxed)),
+            hits: Arc::clone(&existing.hits),
+            digest: existing.digest,
         }
     }
 }
@@ -134,13 +137,30 @@ pub fn parse_ruleset_bytes(data: &[u8], format_hint: &str) -> Result<(Vec<Compil
             fmt_used = "json".to_string();
         }
     }
-    match fmt_used.as_str() {
-        "srs" => Ok((parse_srs_ruleset(data)?, "srs".to_string())),
-        "json" => Ok((parse_json_ruleset(data)?, "json".to_string())),
-        _ => Err(CowError::Config(format!(
-            "unsupported ruleSet format {fmt_used:?}"
-        ))),
+    let rules = match fmt_used.as_str() {
+        "srs" => parse_srs_ruleset(data)?,
+        "json" => parse_json_ruleset(data)?,
+        _ => {
+            return Err(CowError::Config(format!(
+                "unsupported ruleSet format {fmt_used:?}"
+            )))
+        }
+    };
+    fn usable(rule: &CompiledRule) -> bool {
+        if rule.is_logical {
+            return !rule.sub_rules.is_empty()
+                && if rule.logical_or {
+                    rule.sub_rules.iter().any(usable)
+                } else {
+                    rule.sub_rules.iter().all(usable)
+                };
+        }
+        rule.has_supported && !rule.has_unsupported && rule.entry_count() > 0
     }
+    if !rules.iter().any(usable) {
+        return Err(CowError::Config("ruleSet has no usable rules".into()));
+    }
+    Ok((rules, fmt_used))
 }
 
 pub fn normalize_target_host(host: &str) -> (String, Option<IpAddr>) {
@@ -184,34 +204,17 @@ pub fn rule_cache_file_path(cache_dir: &str, cfg: &RuleSetConfig) -> String {
         .into_owned()
 }
 
-pub fn read_file_limited(path: &str, max_bytes: usize) -> std::io::Result<Vec<u8>> {
-    let meta = std::fs::metadata(path)?;
-    if meta.len() > max_bytes as u64 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("ruleSet file exceeds max allowed size ({max_bytes} bytes)"),
-        ));
-    }
-    let data = std::fs::read(path)?;
-    if data.len() > max_bytes {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("ruleSet file exceeds max allowed size ({max_bytes} bytes)"),
-        ));
-    }
-    Ok(data)
-}
+pub use crate::persistence::read_file_limited;
 
 pub fn write_rule_cache_atomic(path: &str, data: &[u8]) -> std::io::Result<()> {
-    if path.is_empty() {
-        return Ok(());
-    }
-    if let Some(parent) = Path::new(path).parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = format!("{path}.tmp");
-    std::fs::write(&tmp, data)?;
-    std::fs::rename(tmp, path)
+    crate::persistence::write(path, data, true)
+}
+
+struct Candidate {
+    digest: [u8; 32],
+    rules: Arc<Vec<CompiledRule>>,
+    format: String,
+    cache: Option<PendingWrite>,
 }
 
 pub type RemoteFetchFuture<'a> =
@@ -277,7 +280,12 @@ impl RuleManager {
         None
     }
 
-    pub fn match_target(&self, host: &str, port: u16, network: &str) -> Option<(RuleAction, String)> {
+    pub fn match_target(
+        &self,
+        host: &str,
+        port: u16,
+        network: &str,
+    ) -> Option<(RuleAction, String)> {
         self.match_internal(host, port, network, true)
     }
 
@@ -336,7 +344,8 @@ impl RuleManager {
                 loaded: false,
                 last_updated: None,
                 last_error: String::new(),
-                hits: AtomicI64::new(0),
+                hits: Arc::new(AtomicI64::new(0)),
+                digest: None,
             };
             let path = if cfg.remote {
                 rule_cache_file_path(cache_dir, cfg)
@@ -344,38 +353,40 @@ impl RuleManager {
                 cfg.source.clone()
             };
             if !path.is_empty() {
-                match read_file_limited(&path, MAX_RULESET_DOWNLOAD_BYTES) {
-                    Ok(data) => match parse_ruleset_bytes(&data, &cfg.format) {
-                        Ok((rules, actual_fmt)) => {
-                            cs.rules = Arc::new(rules);
-                            cs.actual_fmt = actual_fmt;
-                            cs.loaded = true;
-                            if let Ok(meta) = std::fs::metadata(&path) {
-                                cs.last_updated = meta.modified().ok();
-                            }
-                            tracing::info!(
-                                "loaded ruleSet {:?} ({}, {}, {} entries)",
-                                cfg.name,
-                                cfg.action.as_str(),
-                                cs.actual_fmt,
-                                cs.entry_count()
-                            );
-                        }
-                        Err(e) => {
-                            cs.last_error = e.to_string();
-                            tracing::error!(
-                                "failed to parse ruleSet {:?} from {}: {}",
-                                cfg.name,
-                                path,
-                                e
-                            );
-                        }
-                    },
+                let parse = |data: &[u8]| {
+                    parse_ruleset_bytes(data, &cfg.format)
+                        .map(|(rules, format)| (rules, format, Sha256::digest(data).into()))
+                };
+                let result = if cfg.remote {
+                    crate::persistence::load(&path, MAX_RULESET_DOWNLOAD_BYTES, parse)
+                } else {
+                    read_file_limited(&path, MAX_RULESET_DOWNLOAD_BYTES)
+                        .map_err(CowError::Io)
+                        .and_then(|data| parse(&data))
+                        .map(Some)
+                };
+                match result {
+                    Ok(Some((rules, actual_fmt, digest))) => {
+                        cs.digest = Some(digest);
+                        cs.rules = Arc::new(rules);
+                        cs.actual_fmt = actual_fmt;
+                        cs.loaded = true;
+                        cs.last_updated = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+                        tracing::info!(
+                            "loaded ruleSet {:?} ({} entries)",
+                            cfg.name,
+                            cs.entry_count()
+                        );
+                    }
+                    Ok(None) => {}
                     Err(e) => {
-                        if !cfg.remote || e.kind() != std::io::ErrorKind::NotFound {
-                            cs.last_error = e.to_string();
-                            tracing::error!("failed to read ruleSet {:?} ({}): {}", cfg.name, path, e);
-                        }
+                        cs.last_error = e.to_string();
+                        tracing::error!(
+                            "failed to load ruleSet {:?} from {}: {}",
+                            cfg.name,
+                            path,
+                            e
+                        );
                     }
                 }
             }
@@ -410,7 +421,8 @@ impl RuleManager {
                         loaded: true,
                         last_updated: Some(SystemTime::now()),
                         last_error: String::new(),
-                        hits: AtomicI64::new(existing.hits.load(Ordering::Relaxed)),
+                        hits: Arc::clone(&existing.hits),
+                        digest: None,
                     }));
                 }
                 Err(e) => {
@@ -423,7 +435,9 @@ impl RuleManager {
                         existing.cfg.name,
                         msg
                     );
-                    next_sets.push(Arc::new(CompiledRuleSet::clone_preserving_rules(existing, msg)));
+                    next_sets.push(Arc::new(CompiledRuleSet::clone_preserving_rules(
+                        existing, msg,
+                    )));
                 }
             }
         }
@@ -434,141 +448,173 @@ impl RuleManager {
     }
 
     pub async fn try_update_all(&self, include_remote: bool) -> (Vec<RuleSetStatus>, bool) {
+        let (statuses, started, _) = self.try_update_with_changes(include_remote).await;
+        (statuses, started)
+    }
+
+    pub(crate) async fn try_update_with_changes(
+        &self,
+        include_remote: bool,
+    ) -> (Vec<RuleSetStatus>, bool, bool) {
         let Ok(_guard) = self.update_mu.try_lock() else {
-            return (self.statuses(), false);
+            return (self.statuses(), false, false);
         };
-        let statuses = self.update_all_locked(include_remote).await;
-        (statuses, true)
+        let (statuses, changed) = self.update_all_locked(include_remote).await;
+        (statuses, true, changed)
     }
 
     pub async fn update_all(&self, include_remote: bool) -> Vec<RuleSetStatus> {
         let _guard = self.update_mu.lock().await;
-        self.update_all_locked(include_remote).await
+        self.update_all_locked(include_remote).await.0
     }
 
-    async fn update_all_locked(&self, include_remote: bool) -> Vec<RuleSetStatus> {
+    async fn update_all_locked(&self, include_remote: bool) -> (Vec<RuleSetStatus>, bool) {
         let cur = self.snapshot.load_full();
         if cur.is_empty() {
-            return Vec::new();
+            return (Vec::new(), false);
         }
         let cache_dir = self.cache_dir.lock().clone();
         let fetcher = self.fetcher.lock().clone();
 
-        let mut updated_entries: Vec<Option<Arc<CompiledRuleSet>>> = vec![None; cur.len()];
+        // Workers only stage private files. Dropping a timed-out batch cancels
+        // downloads and even late blocking jobs can never publish their result.
+        let mut jobs = tokio::task::JoinSet::new();
         let sem = Arc::new(tokio::sync::Semaphore::new(RULESET_UPDATE_CONCURRENCY));
-        let mut handles = Vec::new();
-
+        let mut staged: Vec<Option<Result<Candidate>>> = (0..cur.len()).map(|_| None).collect();
         for (idx, existing) in cur.iter().enumerate() {
             if existing.cfg.remote != include_remote {
                 continue;
             }
-            let existing = Arc::clone(existing);
+            let base = Arc::clone(existing);
             let cache_dir = cache_dir.clone();
             let fetcher = fetcher.clone();
-            let faults = self.faults.lock().clone();
             let sem = Arc::clone(&sem);
-
-            handles.push(tokio::spawn(async move {
+            jobs.spawn(async move {
                 let _permit = sem.acquire().await;
-                let res = Self::fetch_and_compile_one(&existing, &cache_dir, fetcher, faults).await;
-                (idx, res)
-            }));
+                (idx, Self::prepare_update(base, cache_dir, fetcher).await)
+            });
         }
-
-        for h in handles {
-            if let Ok((idx, entry)) = h.await {
-                updated_entries[idx] = Some(entry);
+        while let Some(job) = jobs.join_next().await {
+            match job {
+                Ok((idx, result)) => staged[idx] = Some(result),
+                Err(e) => tracing::error!("ruleSet worker failed: {e}"),
             }
         }
 
-        let _s = self.snap_mu.lock();
-        let latest = self.snapshot.load();
-        let mut merged = Vec::with_capacity(cur.len());
-        for i in 0..cur.len() {
-            if let Some(upd) = updated_entries[i].take() {
-                if let Some(lat) = latest.get(i) {
-                    let lh = lat.hits.load(Ordering::Relaxed);
-                    if lh > upd.hits.load(Ordering::Relaxed) {
-                        upd.hits.store(lh, Ordering::Relaxed);
-                    }
+        // Publish without an await between rename and snapshot replacement.
+        let mut publish = || {
+            let _s = self.snap_mu.lock();
+            let mut changed = false;
+            let latest = self.snapshot.load_full();
+            let mut merged = latest.as_ref().clone();
+            for (idx, existing) in cur.iter().enumerate() {
+                if existing.cfg.remote != include_remote
+                    || !latest
+                        .get(idx)
+                        .is_some_and(|set| Arc::ptr_eq(existing, set))
+                {
+                    continue;
                 }
-                merged.push(upd);
-            } else if let Some(lat) = latest.get(i) {
-                merged.push(Arc::clone(lat));
-            } else {
-                merged.push(Arc::clone(&cur[i]));
+                let result = staged[idx]
+                    .take()
+                    .unwrap_or_else(|| Err(CowError::Message("ruleSet worker failed".into())))
+                    .and_then(|candidate| {
+                        if let Some(cache) = candidate.cache {
+                            cache.commit().map_err(|e| {
+                                CowError::Message(format!("commit ruleSet cache: {e}"))
+                            })?;
+                        }
+                        changed |= existing.digest != Some(candidate.digest);
+                        Ok(CompiledRuleSet {
+                            cfg: existing.cfg.clone(),
+                            actual_fmt: candidate.format,
+                            rules: candidate.rules,
+                            loaded: true,
+                            last_updated: Some(SystemTime::now()),
+                            last_error: String::new(),
+                            hits: Arc::clone(&existing.hits),
+                            digest: Some(candidate.digest),
+                        })
+                    });
+                merged[idx] = Arc::new(result.unwrap_or_else(|e| {
+                    let msg = e.to_string();
+                    if let Some(fs) = self.faults.lock().as_ref() {
+                        fs.record("ruleset", &existing.cfg.name, &existing.cfg.source, &msg);
+                    }
+                    tracing::error!("failed to update ruleSet {:?}: {}", existing.cfg.name, msg);
+                    CompiledRuleSet::clone_preserving_rules(existing, msg)
+                }));
             }
+            self.snapshot.store(Arc::new(merged));
+            (self.statuses(), changed)
+        };
+        if tokio::runtime::Handle::current().runtime_flavor()
+            == tokio::runtime::RuntimeFlavor::MultiThread
+        {
+            tokio::task::block_in_place(publish)
+        } else {
+            publish()
         }
-        let out: Vec<RuleSetStatus> = merged.iter().map(|s| s.status()).collect();
-        self.snapshot.store(Arc::new(merged));
-        out
     }
 
-    async fn fetch_and_compile_one(
-        existing: &CompiledRuleSet,
-        cache_dir: &str,
+    async fn prepare_update(
+        base: Arc<CompiledRuleSet>,
+        cache_dir: String,
         fetcher: Option<RemoteFetchFn>,
-        faults: Option<Arc<FaultStore>>,
-    ) -> Arc<CompiledRuleSet> {
-        let data_res: Result<Vec<u8>> = if existing.cfg.remote {
-            match fetcher {
-                Some(f) => tokio::time::timeout(RULESET_ITEM_TIMEOUT, f(&existing.cfg.source))
+    ) -> Result<Candidate> {
+        let cfg = base.cfg.clone();
+        let remote = if cfg.remote {
+            let fetch =
+                fetcher.ok_or_else(|| CowError::Message("no remote fetcher configured".into()))?;
+            Some(
+                tokio::time::timeout(RULESET_ITEM_TIMEOUT, fetch(&cfg.source))
                     .await
-                    .map_err(|_| CowError::Message("ruleSet fetch timeout".into()))
-                    .and_then(|r| r),
-                None => Err(CowError::Message("no remote fetcher configured".into())),
-            }
+                    .map_err(|_| CowError::Message("ruleSet fetch timeout".into()))??,
+            )
         } else {
-            read_file_limited(&existing.cfg.source, MAX_RULESET_DOWNLOAD_BYTES).map_err(CowError::Io)
+            None
         };
-
-        let data = match data_res {
-            Ok(d) => d,
-            Err(e) => {
-                let msg = e.to_string();
-                if let Some(fs) = faults.as_ref() {
-                    fs.record("ruleset", &existing.cfg.name, &existing.cfg.source, &msg);
-                }
-                tracing::error!("failed to update ruleSet {:?}: {}", existing.cfg.name, msg);
-                return Arc::new(CompiledRuleSet::clone_preserving_rules(existing, msg));
+        tokio::task::spawn_blocking(move || {
+            let data = match remote {
+                Some(data) => data,
+                None => read_file_limited(&cfg.source, MAX_RULESET_DOWNLOAD_BYTES)?,
+            };
+            if data.len() > MAX_RULESET_DOWNLOAD_BYTES {
+                return Err(CowError::Config("ruleSet exceeds download limit".into()));
             }
-        };
-
-        match parse_ruleset_bytes(&data, &existing.cfg.format) {
-            Ok((rules, actual_fmt)) => {
-                if existing.cfg.remote && !cache_dir.is_empty() {
-                    let cache_path = rule_cache_file_path(cache_dir, &existing.cfg);
-                    if let Err(e) = write_rule_cache_atomic(&cache_path, &data) {
-                        tracing::warn!(
-                            "failed to cache ruleSet {:?}: {}",
-                            existing.cfg.name,
-                            e
-                        );
-                    }
+            let digest: [u8; 32] = Sha256::digest(&data).into();
+            let (rules, format) = if base.digest == Some(digest) {
+                (Arc::clone(&base.rules), base.actual_fmt.clone())
+            } else {
+                let (rules, format) = parse_ruleset_bytes(&data, &cfg.format)?;
+                (Arc::new(rules), format)
+            };
+            let cache = if cfg.remote && !cache_dir.is_empty() {
+                let path = rule_cache_file_path(&cache_dir, &cfg);
+                let old = read_file_limited(&path, MAX_RULESET_DOWNLOAD_BYTES).ok();
+                if old.as_ref() == Some(&data) {
+                    None
+                } else {
+                    // Never rotate an externally damaged cache over a good backup.
+                    let backup =
+                        old.is_some_and(|bytes| base.digest == Some(Sha256::digest(bytes).into()));
+                    Some(
+                        PendingWrite::prepare(&path, &data, backup)
+                            .map_err(|e| CowError::Message(format!("stage ruleSet cache: {e}")))?,
+                    )
                 }
-                Arc::new(CompiledRuleSet {
-                    cfg: existing.cfg.clone(),
-                    actual_fmt,
-                    rules: Arc::new(rules),
-                    loaded: true,
-                    last_updated: Some(SystemTime::now()),
-                    last_error: String::new(),
-                    hits: AtomicI64::new(existing.hits.load(Ordering::Relaxed)),
-                })
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                if let Some(fs) = faults.as_ref() {
-                    fs.record("ruleset", &existing.cfg.name, &existing.cfg.source, &msg);
-                }
-                tracing::error!(
-                    "failed to parse updated ruleSet {:?}: {}",
-                    existing.cfg.name,
-                    msg
-                );
-                Arc::new(CompiledRuleSet::clone_preserving_rules(existing, msg))
-            }
-        }
+            } else {
+                None
+            };
+            Ok(Candidate {
+                digest,
+                rules,
+                format,
+                cache,
+            })
+        })
+        .await
+        .map_err(|e| CowError::Message(format!("ruleSet compilation failed: {e}")))?
     }
 }
 
@@ -656,3 +702,6 @@ mod tests {
         assert!(!ip_rules[0].matches("", Some("10.20.1.5".parse().unwrap()), 443, "udp"));
     }
 }
+
+#[cfg(test)]
+mod update_tests;

@@ -129,9 +129,22 @@ pub async fn sniff_tproxy_tcp_prefix<S: AsyncRead + Unpin>(
 
 pub async fn handle_tproxy_tcp_conn<S>(
     state: Arc<AppState>,
+    conn: S,
+    remote_addr: Option<SocketAddr>,
+    orig_dst: SocketAddr,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let Some(permit) = state.admit_tcp(remote_addr) else { return; };
+    handle_tproxy_tcp_conn_admitted(state, conn, remote_addr, orig_dst, permit).await;
+}
+
+pub(super) async fn handle_tproxy_tcp_conn_admitted<S>(
+    state: Arc<AppState>,
     mut conn: S,
     remote_addr: Option<SocketAddr>,
     orig_dst: SocketAddr,
+    mut permit: super::limits::Permit,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -144,6 +157,7 @@ pub async fn handle_tproxy_tcp_conn<S>(
         state.config.read_timeout,
     )
     .await;
+    permit.ready();
     if closed_early {
         return;
     }

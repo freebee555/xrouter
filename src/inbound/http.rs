@@ -79,14 +79,11 @@ pub async fn serve_http_listener(
                 match res {
                     Ok((stream, remote)) => {
                         let local = stream.local_addr().ok();
+                        let Some(permit) = state.admit_tcp(Some(remote)) else { continue; };
                         let st = Arc::clone(&state);
                         let m = Arc::clone(&meta);
                         tokio::spawn(async move {
-                            st.health.inc_cli();
-                            st.health.inc_task();
-                            handle_http_client(st.clone(), stream, Some(remote), local, m).await;
-                            st.health.dec_task();
-                            st.health.dec_cli();
+                            handle_http_client_admitted(st, stream, Some(remote), local, m, permit).await;
                         });
                     }
                     Err(e) => {
@@ -157,6 +154,20 @@ pub async fn handle_http_client<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    let Some(permit) = state.admit_tcp(remote_addr) else { return; };
+    handle_http_client_admitted(state, stream, remote_addr, local_addr, meta, permit).await;
+}
+
+pub(super) async fn handle_http_client_admitted<S>(
+    state: Arc<AppState>,
+    stream: S,
+    remote_addr: Option<SocketAddr>,
+    local_addr: Option<SocketAddr>,
+    meta: Arc<HttpListenerMeta>,
+    mut permit: super::limits::Permit,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
     let mut reader = BufReader::with_capacity(HTTP_BUF_SIZE, stream);
     let mut authed = false;
     let client_ip = remote_addr.map(|a| a.ip().to_string()).unwrap_or_default();
@@ -191,6 +202,7 @@ pub async fn handle_http_client<S>(
             }
         };
 
+        permit.ready();
         if is_self_request(&state, &mut req) {
             match serve_self_url(&state, reader.get_mut(), &req, local_addr, &meta).await {
                 HttpOutcome::Continue => continue,

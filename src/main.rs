@@ -67,6 +67,30 @@ fn init_logging(args: &RunArgs, log_file: &str) {
         .try_init();
 }
 
+async fn refresh_remote(state: &AppState) {
+    let timeout = ruleset_batch_timeout(state.rules.count());
+    if tokio::time::timeout(timeout, state.refresh_remote_rules())
+        .await
+        .is_err()
+    {
+        tracing::error!("remote ruleSet batch timed out, keeping previous rules");
+    }
+}
+
+async fn persist_background(state: Arc<AppState>, stats: bool) {
+    if let Err(e) = tokio::task::spawn_blocking(move || {
+        if stats {
+            state.site_stat.store_on_tick(&state.config, false);
+        } else if let Err(e) = state.faults.flush() {
+            tracing::error!("failed to flush faults, will retry: {e}");
+        }
+    })
+    .await
+    {
+        tracing::error!("persistence task failed: {e}");
+    }
+}
+
 fn spawn_background_tasks(state: Arc<AppState>, shutdown: watch::Receiver<bool>) {
     // Watch direct/blocked and local ruleSet files for hot reload.
     {
@@ -83,8 +107,7 @@ fn spawn_background_tasks(state: Arc<AppState>, shutdown: watch::Receiver<bool>)
         let mut sd = shutdown.clone();
         let interval = state.config.rule_update_interval;
         tokio::spawn(async move {
-            let batch_timeout = ruleset_batch_timeout(st.rules.count());
-            let _ = tokio::time::timeout(batch_timeout, st.rules.try_update_all(true)).await;
+            refresh_remote(&st).await;
 
             if interval.is_zero() {
                 return;
@@ -100,8 +123,7 @@ fn spawn_background_tasks(state: Arc<AppState>, shutdown: watch::Receiver<bool>)
                         }
                     }
                     _ = tick.tick() => {
-                        let bt = ruleset_batch_timeout(st.rules.count());
-                        let _ = tokio::time::timeout(bt, st.rules.try_update_all(true)).await;
+                        refresh_remote(&st).await;
                     }
                 }
             }
@@ -148,7 +170,7 @@ fn spawn_background_tasks(state: Arc<AppState>, shutdown: watch::Receiver<bool>)
                         }
                     }
                     _ = tick.tick() => {
-                        st.site_stat.store_on_tick(&st.config, false);
+                        persist_background(Arc::clone(&st), true).await;
                     }
                 }
             }
@@ -172,7 +194,7 @@ fn spawn_background_tasks(state: Arc<AppState>, shutdown: watch::Receiver<bool>)
                         }
                     }
                     _ = fault_tick.tick() => {
-                        let _ = st.faults.flush();
+                        persist_background(Arc::clone(&st), false).await;
                         st.dns.connections.reap_stale();
                         reap_cnt = reap_cnt.wrapping_add(1);
                         if reap_cnt.is_multiple_of(12) {
@@ -244,7 +266,9 @@ async fn run_proxy_server(state: Arc<AppState>, cfg: Config) {
 
     let _ = shutdown_tx.send(true);
     state.site_stat.store_on_tick(&cfg, true);
-    let _ = state.faults.flush();
+    if let Err(e) = state.faults.flush() {
+        tracing::error!("failed to flush faults at shutdown: {e}");
+    }
 
     let _ = tokio::time::timeout(Duration::from_secs(3), async {
         for h in listener_handles {
@@ -255,11 +279,7 @@ async fn run_proxy_server(state: Arc<AppState>, cfg: Config) {
 }
 
 #[cfg(unix)]
-async fn wait_for_signals(
-    state: &Arc<AppState>,
-    cfg: &Config,
-    shutdown_tx: &watch::Sender<bool>,
-) {
+async fn wait_for_signals(state: &Arc<AppState>, cfg: &Config, shutdown_tx: &watch::Sender<bool>) {
     use std::os::unix::process::CommandExt;
     use tokio::signal::unix::{signal, SignalKind};
 
@@ -295,7 +315,7 @@ async fn wait_for_signals(
                 tracing::info!("received SIGUSR1, saving state and relaunching");
                 let _ = shutdown_tx.send(true);
                 state.site_stat.store_on_tick(cfg, true);
-                let _ = state.faults.flush();
+                if let Err(e) = state.faults.flush() { tracing::error!("failed to flush faults at shutdown: {e}"); }
                 if let Ok(exe) = std::env::current_exe() {
                     let args: Vec<String> = std::env::args().skip(1).collect();
                     let err = std::process::Command::new(exe).args(args).exec();

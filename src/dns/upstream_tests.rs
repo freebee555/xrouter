@@ -149,7 +149,12 @@ async fn encrypted_dns_reuses_connections_and_recovers_from_idle_close() {
                     assert_eq!(&response[..2], &id.to_be_bytes());
                 }
                 assert_eq!(count.load(Ordering::SeqCst), if close_each { 3 } else { 1 });
+                let stats = state.dns.snapshot(&state.config.dns);
+                assert_eq!(stats.fresh_stream_responses, if close_each { 3 } else { 1 });
+                assert_eq!(stats.reused_stream_responses, if close_each { 0 } else { 2 });
+                assert_eq!(stats.idle_connections, 1);
                 state.dns.clear_cache();
+                assert_eq!(state.dns.connections.idle_count(), 0);
                 query_single_server(
                     &state,
                     &tls,
@@ -400,4 +405,17 @@ async fn lan_names_avoid_public_dns_and_preserve_local_resolvers() {
     assert_eq!(answer[3] & 15, 3);
     assert!(mixed.faults.list("").is_empty());
     mock.await.unwrap();
+}
+
+#[test]
+fn socks_dns_checks_destination_without_resolving_names_locally() {
+    let mut server = server_config(DnsProto::Udp, 53);
+    assert!(matches_resolver(&server, "::ffff:127.0.0.1", 53));
+    assert!(!matches_resolver(&server, "127.0.0.2", 53));
+    assert!(!matches_resolver(&server, "127.0.0.1", 54));
+    assert!(!matches_resolver(&server, "resolver.example", 53));
+    server.host = "resolver.example".into();
+    assert!(matches_resolver(&server, "RESOLVER.example.", 53));
+    assert!(matches_resolver(&server, "192.0.2.1", 53));
+    assert!(!matches_resolver(&server, "different.example", 53));
 }

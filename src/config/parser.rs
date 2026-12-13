@@ -2,7 +2,7 @@ use std::path::Path;
 
 use crate::cli::args::RunArgs;
 use crate::config::{
-    parse_go_duration, parse_port_allow_entry, parse_proxy_name, parse_rule_action, Config,
+    parse_duration, parse_port_allow_entry, parse_proxy_name, parse_rule_action, Config,
     ListenConfig, ParentKind, ParentProxyConfig, RuleSetConfig, DEFAULT_LISTEN_ADDR,
 };
 use crate::error::{CowError, Result};
@@ -387,6 +387,9 @@ pub fn parse_config_file(rc_path: &str, cli_override: Option<&RunArgs>) -> Resul
             )));
         }
 
+        let limit = || val.parse::<u16>().map_err(|_| {
+            CowError::Config(format!("{key} must be between 1 and 65535"))
+        });
         match key {
             "listen" => {
                 if !cmd_has_listen {
@@ -510,12 +513,12 @@ pub fn parse_config_file(rc_path: &str, cli_override: Option<&RunArgs>) -> Resul
                 cfg.user_passwd_file = p;
             }
             "allowedClient" => cfg.allowed_client = val.to_string(),
-            "authTimeout" => cfg.auth_timeout = parse_go_duration(val)?,
+            "authTimeout" => cfg.auth_timeout = parse_duration(val)?,
             "core" => cfg.core = parse_i32(val, "core")?,
             "httpErrorCode" => cfg.http_error_code = parse_i32(val, "httpErrorCode")?,
-            "readTimeout" => cfg.read_timeout = parse_go_duration(val)?,
-            "dialTimeout" => cfg.dial_timeout = parse_go_duration(val)?,
-            "raceDelay" => cfg.race_delay = parse_go_duration(val)?,
+            "readTimeout" => cfg.read_timeout = parse_duration(val)?,
+            "dialTimeout" => cfg.dial_timeout = parse_duration(val)?,
+            "raceDelay" => cfg.race_delay = parse_duration(val)?,
             "detectSSLErr" => cfg.detect_ssl_err = parse_bool(val, "detectSSLErr")?,
             "estimateTarget" => cfg.estimate_target = val.to_string(),
             "ruleSet" => {
@@ -562,7 +565,7 @@ pub fn parse_config_file(rc_path: &str, cli_override: Option<&RunArgs>) -> Resul
                     remote,
                 });
             }
-            "ruleUpdateInterval" => cfg.rule_update_interval = parse_go_duration(val)?,
+            "ruleUpdateInterval" => cfg.rule_update_interval = parse_duration(val)?,
             "ruleCacheDir" => cfg.rule_cache_dir = expand_tilde(val),
             "webAddr" => {
                 check_server_addr(val)
@@ -578,7 +581,7 @@ pub fn parse_config_file(rc_path: &str, cli_override: Option<&RunArgs>) -> Resul
                 cfg.web_auth = val.to_string();
             }
             "webSessionTtl" => {
-                let d = parse_go_duration(val)?;
+                let d = parse_duration(val)?;
                 if d.is_zero() {
                     return Err(CowError::Config("webSessionTtl must be > 0".into()));
                 }
@@ -593,13 +596,20 @@ pub fn parse_config_file(rc_path: &str, cli_override: Option<&RunArgs>) -> Resul
                 }
                 cfg.tproxy_mark = n;
             }
+            "maxTcpConnections" => cfg.limits.max_tcp_connections = limit()?,
+            "maxTcpConnectionsPerClient" => cfg.limits.max_tcp_connections_per_client = limit()?,
+            "maxPendingHandshakes" => cfg.limits.max_pending_handshakes = limit()?,
+            "maxPendingHandshakesPerClient" => cfg.limits.max_pending_handshakes_per_client = limit()?,
+            "maxUdpFlows" => cfg.limits.max_udp_flows = limit()?,
+            "maxUdpFlowsPerClient" => cfg.limits.max_udp_flows_per_client = limit()?,
+            "maxDnsQueries" => cfg.limits.max_dns_queries = limit()?,
             "quicPolicy" | "tproxyQuicPolicy" => {
                 cfg.quic_policy = serde_json::from_value(serde_json::Value::String(val.into()))
                     .map_err(|e| CowError::Config(format!("quicPolicy: {e}")))?;
             }
             "tproxySniff" => cfg.tproxy_sniff = parse_bool(val, "tproxySniff")?,
             "tproxySniffTimeout" => {
-                let d = parse_go_duration(val)?;
+                let d = parse_duration(val)?;
                 if d.is_zero() {
                     return Err(CowError::Config(
                         "tproxySniffTimeout must be > 0".into(),
@@ -612,6 +622,7 @@ pub fn parse_config_file(rc_path: &str, cli_override: Option<&RunArgs>) -> Resul
     }
     }
 
+    cfg.limits.validate()?;
     if let Some(cli) = cli_override {
         if let Some(c) = cli.core {
             if c != 0 {
@@ -680,17 +691,17 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn test_parse_go_duration() {
-        assert_eq!(parse_go_duration("0").unwrap(), Duration::ZERO);
-        assert_eq!(parse_go_duration("500ms").unwrap(), Duration::from_millis(500));
-        assert_eq!(parse_go_duration("5s").unwrap(), Duration::from_secs(5));
-        assert_eq!(parse_go_duration("24h").unwrap(), Duration::from_secs(86400));
+    fn test_parse_duration() {
+        assert_eq!(parse_duration("0").unwrap(), Duration::ZERO);
+        assert_eq!(parse_duration("500ms").unwrap(), Duration::from_millis(500));
+        assert_eq!(parse_duration("5s").unwrap(), Duration::from_secs(5));
+        assert_eq!(parse_duration("24h").unwrap(), Duration::from_secs(86400));
         assert_eq!(
-            parse_go_duration("1h30m").unwrap(),
+            parse_duration("1h30m").unwrap(),
             Duration::from_secs(5400)
         );
         assert_eq!(
-            parse_go_duration("1.5s").unwrap(),
+            parse_duration("1.5s").unwrap(),
             Duration::from_millis(1500)
         );
     }

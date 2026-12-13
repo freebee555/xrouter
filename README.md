@@ -2,7 +2,7 @@
 
 xRouter 是一个基于 Rust 构建的智能 HTTP / SOCKS5 / Mixed / TPROXY 路由代理服务器，能够自动识别直连受阻或不可达的站点，并仅对需要转发的流量动态调度上游代理，同时支持自定义规则集分流与内置 Web 状态诊断面板。
 
-当前版本：V1.3 (`1.3.4`)
+当前版本：V1.3 (`1.3.10`)
 
 ## 核心功能
 
@@ -29,8 +29,6 @@ xRouter 是一个基于 Rust 构建的智能 HTTP / SOCKS5 / Mixed / TPROXY 路�
 | **上游协议聚焦** | 保留并增强 SOCKS5 与 HTTP CONNECT 上游节点、命名分流节点与连接池复用 |
 | **现代规则集与嗅探** | 支持 sing-box JSON/SRS 规则集、TLS/HTTP/QUIC SNI 首包嗅探、TLS 劫持安全探测与重放 |
 | **运维诊断工具链** | 内置 `xrouter check` 配置体检与 `xrouter doctor` 网络/权限/策略路由诊断子命令 |
-
-历史 Go 版本参考源码归档于 [`legacy-go/`](legacy-go/)。
 
 ## 快速开始
 
@@ -61,7 +59,7 @@ Unix 系统默认按顺序查找 `~/.xrouter/config.json`，若不存在则回�
     }
   },
   "routing": {
-    "quicPolicy": "block-proxy",
+    "quicPolicy": "allow",
     "alwaysProxy": false,
     "raceDelay": "500ms",
     "dialTimeout": "5s",
@@ -108,7 +106,7 @@ xrouter migrate [-c ...] [-out ...] [-force] # 将旧版 rc 配置转换为模�
 | `listen` | 本地监听地址 | `listen = mixed://127.0.0.1:7777`、`tproxy://0.0.0.0:7893`、`http://...` 或 `socks5://...` |
 | `tproxyMark` | Linux TPROXY 出站 socket 的 `SO_MARK` 标记（十进制或 `0xff`，用于绕过本机 `OUTPUT` 链防环路） | `tproxyMark = 255` |
 | `tproxySniff` | TPROXY 是否对 TCP（TLS SNI / HTTP Host）和 UDP（QUIC Initial SNI）执行首包域名嗅探（默认 `true`） | `tproxySniff = true` |
-| `routing.quicPolicy` / `quicPolicy` | UDP 入站 QUIC 策略（默认 `block-proxy`） | `allow` / `block-proxy` / `block-all` |
+| `routing.quicPolicy` / `quicPolicy` | UDP 入站 QUIC 策略（默认 `allow`） | `allow` / `block-proxy` / `block-all` |
 | `tproxySniffTimeout` | TPROXY TCP 首包嗅探超时时间（默认 `150ms`） | `tproxySniffTimeout = 150ms` |
 | `proxy` | SOCKS5 / HTTP CONNECT 上游代理 | `proxy = socks5://127.0.0.1:1080` 或 `proxy = http://user:pass@host:port` |
 | `socksParent` | 同上，兼容旧配置写法 | `socksParent = 127.0.0.1:1080` |
@@ -180,9 +178,58 @@ table inet xrouter_tproxy {
 }
 ```
 
-### 1.3.3 的 UDP 入站 QUIC 策略
+### TPROXY UDP 会话与统计
 
-旧配置升级后默认采用 `block-proxy`，拦截命中强制代理、命名代理或学习代理的 QUIC 流量，包括允许回退直连的代理路由。直连 QUIC 保留。设为 `allow` 可恢复旧行为，`block-all` 也会拦截直连 QUIC。已有屏蔽规则优先。修改后需重启。
+从 1.3.6 起，同一 UDP 流在同一代理路由上固定使用共享或独立的 SOCKS5 UDP 关联。嗅探到域名时使用独立关联，纯 IP 目标可共享。共享回包按 IP 和端口精确匹配。为避免迟到的回包发给新客户端，已释放的目标在原共享池中不再分配。目标冲突或共享池达到 256 个目标时，新流使用独立关联。上游控制连接断开后，后续数据包触发重建。并发较高时，独立关联可能增加 TCP 控制连接和 UDP 套接字用量。
+
+面板分别显示规则屏蔽、端口拒绝及防环路、QUIC 策略拦截、异常丢包和回包失败。为兼容旧版，`runtime.udpDroppedPackets` 仍为 `udpRuleBlockedPackets`、`udpPolicyRejectedPackets`、`udpLimitRejected` 和 `udpErrorPackets` 的合计，不含 QUIC 策略拦截和回包发送失败。无法匹配的 TPROXY 回包计入 `udpDropsByReason.tproxyUnmatched`，属于异常丢包。
+
+### 1.3.10 规则集更新与恢复
+
+沿用现有配置。远程更新只接受 HTTP 200 完整响应，禁止 HTTPS 重定向到 HTTP。下载上限为 32 MiB，SRS 解压上限为 64 MiB。空规则集、没有可用匹配条件的规则集和损坏的 SRS 文件会被拒绝。要停用某个规则集，请从配置中移除并重启。
+
+批次准备阶段超时会放弃整批候选文件。发布时每个规则集独立处理，失败项沿用旧规则，其他成功项仍可更新。启用缓存时，新内容须先写入缓存才能生效。首次加载若没有可用文件，该项显示加载失败。远程规则内容不变时复用已编译规则，保留 DNS 缓存。手动更新接口 `/api/rulesets/update` 返回失败数量 `failed`，并用 `ruleSets[].lastError` 标明原因。
+
+远程规则缓存、站点统计和故障摘要在主文件缺失或校验失败时尝试读取同目录的 `.bak`，校验成功后修复主文件。手工编辑的本地规则不会自动恢复。写入采用同目录临时文件和单文件原子替换，Unix 下新文件权限为 `0600`，写入目标须为普通文件。请为临时文件和备份预留磁盘空间。故障摘要写入失败会在下一轮重试。
+
+### 1.3.9 进程资源监控
+
+启用 Web 面板后，xRouter 每 2 秒采集一次进程资源，多页面共享采样结果。外部监控请改读 `/api/status` 的 `runtime.resources`，旧版协程、堆内存和 GC 字段已删除。无需修改配置。
+
+- `cpuPercent` 按单个逻辑核满载为 100% 计算，多核可超过 100%。首次采样的 CPU 和无法取得的指标返回 `null`，面板显示「—」。`sampleAgeMs` 超过 6000 时提示采样延迟。
+- Linux 和 macOS 上，`rssBytes` 与 `peakRssBytes` 表示当前和峰值常驻内存。面板按 MiB 显示。Linux 从 `/proc/self/status` 读取内存和系统线程数。
+- `openFds` 为已打开的文件描述符数，`fdLimit` 为软上限。使用率达到 80% 显示黄色，达到 90% 显示红色。
+- `threads` 为系统线程数。每次读取状态时，`tokioWorkers` 和 `tokioTasks` 分别从 Tokio 获取工作线程数和存活任务数。
+
+DNS 面板显示空闲连接数（`dns.idleConnections`）。复用率为 `reusedStreamResponses` 除以它与 `freshStreamResponses` 之和，只统计通过校验的 TCP、DoT 和 DoH 响应。
+
+### 1.3.8 并发配额
+
+配置文件顶层可添加 `limits`，与 `routing` 和 `dns` 同级。以下为默认值，每项可单独设置为 1 到 65535 的整数。旧版 rc 文件使用同名字段，例如 `maxTcpConnections = 4096`。修改后重启。
+
+```json
+{
+  "limits": {
+    "maxTcpConnections": 4096,
+    "maxTcpConnectionsPerClient": 512,
+    "maxPendingHandshakes": 256,
+    "maxPendingHandshakesPerClient": 64,
+    "maxUdpFlows": 512,
+    "maxUdpFlowsPerClient": 256,
+    "maxDnsQueries": 512
+  }
+}
+```
+
+- HTTP、Mixed、SOCKS5 和 TPROXY 共享 TCP 连接及握手配额。等待 Mixed 首字节、读取首次 HTTP 请求头、SOCKS5 协商和目标地址、TPROXY 首包嗅探都占用握手名额。握手完成后只占连接名额。达到上限时关闭新连接。
+- TPROXY 的每条 UDP 流和 SOCKS5/Mixed 的每个 UDP ASSOCIATE 各占一个 UDP 名额。后者的 TCP 控制连接还占一个 TCP 名额。满额时拒绝新流，已有流继续转发，空闲回收后释放配额。
+- 全局和单 IP 限制同时生效。按 xRouter 实际看到的来源 IP 计数，IPv4 及其 IPv6 映射形式共用配额。多个设备经过同一 NAT 或前置代理时可能共享一个 IP。
+- `maxDnsQueries` 限制 DNS 监听端口的 UDP 和 TCP 前台并发查询总数。每 IP 每秒查询次数仍由 `dns.maxQueriesPerSecond` 控制。DNS TCP 连接上限 256，后台刷新上限 16。管理面板和上游连接不占代理入口配额。
+- 面板显示当前用量、全局上限和拒绝原因。UDP 配额拒绝单独计入 `runtime.udpLimitRejected`，包括满额时丢弃的新流数据包及拒绝的 SOCKS5 关联请求。清空统计不会释放在用名额。
+
+### UDP 入站 QUIC 策略
+
+从 1.3.5 起，未配置时默认使用 `allow`，直连和代理路由都允许 QUIC。显式配置保持生效。`block-proxy` 拦截强制代理、命名代理和学习代理路由上的 QUIC，包括允许回退直连的代理路由。`block-all` 也会拦截直连 QUIC。已有屏蔽规则优先。修改后需重启。
 
 程序通过带 CRYPTO 数据的 QUIC v1/v2 Initial 包识别流量，不限端口。关闭嗅探时按原目标 IP 分流。未识别到 Initial 的流量可能放行。策略静默丢包，单独计入 `runtime.quicBlockedPackets`。部分客户端需等待超时才回退 TCP，不支持回退的应用可能无法连接。SOCKS5 和 Mixed 的 UDP ASSOCIATE 按客户端提供的目标域名或 IP 分流，仅拦截识别出的 QUIC Initial 包。HTTP CONNECT 仅承载 TCP。内置 DNS 不受影响。旧字段 `tproxy.quicPolicy` 和 rc 的 `tproxyQuicPolicy` 仍可用，作用于所有上述 UDP 入口。
 
@@ -253,6 +300,25 @@ xRouter 将连接被重置、连接超时、首包读取超时、TLS 握手注�
 
 - **DNS 长连接复用**：DoH（HTTP/1.1 Keep-Alive）、DoT 和 TCP DNS 自动复用连接，减少 TCP / SOCKS5 / TLS 握手。按 DNS 地址、TLS 名称和实际出站路径隔离；每条连接同时处理一个查询。每个连接池键最多保留 8 条空闲连接，全局最多 64 条，空闲 30 秒后回收。复用连接失效时，普通 DNS 查询在原出站路径上新建连接重试一次；规则重载、网络重置或切换首选代理会清理相应连接池。无需增加配置。
 - **高性能缓存**：内置 LRU + Singleflight 并发合并缓存，自动按剩余 TTL 递减改写响应包，支持正负缓存、`minTtl`/`maxTtl`/`negativeTtl` 与 `serveStale`，规则更新或 Web UI 纠偏后自动失效。
+
+### 1.3.7 DNS 访问控制与缓存保护
+
+`dns.allowedClients` 独立于代理入口的 `auth.allowedClients`。省略时仅允许回环地址、IPv4 私网、IPv6 ULA 和链路本地地址。显式列表支持单个 IP 和 CIDR，完全替换默认范围，空列表拒绝所有来源。使用公网 IPv6 前缀、运营商共享地址或 VPN 网段时，请按实际来源添加。若前面有 DNS 转发器，xRouter 看到的是转发器地址。
+
+以下示例只允许本机和一个 IPv4 子网。把字段合并到现有 `dns` 对象中，保留现有上游和监听配置。修改后重启。
+
+```json
+{
+  "allowedClients": ["127.0.0.1", "::1", "192.168.1.0/24"],
+  "maxQueriesPerSecond": 300
+}
+```
+
+每个来源 IP 的 UDP 和 TCP 查询共享每秒 300 次的默认限额。每个固定一秒窗口最多记录 4096 个来源，满额时拒绝新来源。`0` 关闭限速，白名单仍然生效。拒绝时丢弃 UDP 请求或关闭 TCP 连接。面板分别显示来源拒绝、限速、并发已满、无效上游响应与后台刷新情况。
+
+所有上游校验事务 ID、响应标志、问题域名、类型、类别和记录边界。UDP 截断后沿原路由重试 TCP。SOCKS5 上游使用 IP 时核对封装来源 IP 和端口。使用域名时允许代理返回解析后的 IP，不额外发起本地解析。这些校验不提供 DNSSEC 验签。
+
+带 EDNS 选项的查询不共享缓存或合并请求。TTL 为 0 或超过 16 KiB 的响应不写入缓存。启用 `serveStale` 后最多并发 16 个后台刷新，同一条目 5 秒内最多启动一次。跳过刷新时仍可返回有效期内的过期缓存。清空缓存或删除域名后，之前启动的查询无法重新写入。
 
 ## 技术栈
 
